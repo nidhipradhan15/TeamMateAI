@@ -323,3 +323,21 @@ def test_ai_chatbot_tool_execution_and_conversation_memory(client):
     assert len(convos) == 1
     assert len(convos[0]["messages"]) == 2
 
+
+def test_optional_resend_email_delivery(monkeypatch):
+    from app.core.config import get_settings
+    from app.utils.notifications import send_optional_email
+
+    assert send_optional_email("user@example.com", "Test", "Hello") is False
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_12345")
+    get_settings.cache_clear()
+    try:
+        with patch("app.utils.notifications.httpx.post", return_value=SimpleNamespace(status_code=200, text="ok")) as mock_post:
+            sent = send_optional_email("teammate@example.com", "Invite", "Join us")
+            assert sent is True
+            mock_post.assert_called_once()
+    finally:
+        monkeypatch.delenv("RESEND_API_KEY", raising=False)
+        get_settings.cache_clear()
+

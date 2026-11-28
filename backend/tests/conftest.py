@@ -8,6 +8,8 @@ from sqlalchemy.pool import StaticPool
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-suite-only-123456"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["RESEND_API_KEY"] = ""
+os.environ["SMTP_HOST"] = ""
 
 from app.core.config import get_settings  # noqa: E402
 from app.database.base import Base  # noqa: E402

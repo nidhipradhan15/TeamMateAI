@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = ""
     SMTP_USE_TLS: bool = True
 
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "TeamMate AI <onboarding@resend.dev>"
+
     AI_RATE_LIMIT: str = "30/minute"
 
     model_config = SettingsConfigDict(
@@ -41,8 +44,16 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
-    def email_configured(self) -> bool:
+    def smtp_configured(self) -> bool:
         return bool(self.SMTP_HOST and self.SMTP_USER and self.SMTP_PASSWORD and self.SMTP_FROM_EMAIL)
+
+    @property
+    def resend_configured(self) -> bool:
+        return bool(self.RESEND_API_KEY.strip())
+
+    @property
+    def email_configured(self) -> bool:
+        return self.resend_configured or self.smtp_configured
 
     @property
     def normalized_database_url(self) -> str:
