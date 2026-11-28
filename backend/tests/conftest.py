@@ -5,12 +5,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-os.environ.setdefault("SECRET_KEY", "test-secret-key-for-pytest-suite-only-123456")
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-suite-only-123456"
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["GEMINI_API_KEY"] = ""
 
+from app.core.config import get_settings  # noqa: E402
 from app.database.base import Base  # noqa: E402
 from app.database.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
+
+get_settings.cache_clear()
 
 
 @pytest.fixture()

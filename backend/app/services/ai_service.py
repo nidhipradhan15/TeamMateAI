@@ -68,6 +68,21 @@ def _extract_usage(response: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _wrap_gemini_error(exc: Exception, prefix: str = "Gemini AI request failed") -> AIServiceError:
+    msg = str(exc)
+    if "503" in msg or "UNAVAILABLE" in msg:
+        return AIServiceError(
+            "Google Gemini is temporarily experiencing high demand. Please wait a few seconds and try again.",
+            status_code=503,
+        )
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return AIServiceError(
+            "Gemini API rate limit or quota reached. Please try again shortly.",
+            status_code=429,
+        )
+    return AIServiceError(f"{prefix}: {msg}", status_code=502)
+
+
 def _generate_structured(prompt: str, schema_cls: Type[TModel]) -> TModel:
     client, model = _get_gemini_client()
     try:
@@ -86,7 +101,7 @@ def _generate_structured(prompt: str, schema_cls: Type[TModel]) -> TModel:
         raise
     except Exception as exc:
         logger.exception("Gemini structured generation failed: %s", exc)
-        raise AIServiceError(f"Gemini AI request failed: {exc}", status_code=502)
+        raise _wrap_gemini_error(exc)
 
 
 def generate_project_plan_ai(
@@ -356,7 +371,7 @@ def generate_project_summary_ai(db: Session, *, user: User, project_id: str) -> 
         resp = client.models.generate_content(model=model, contents=prompt)
         summary_md = resp.text or ""
     except Exception as exc:
-        raise AIServiceError(f"Gemini AI summary failed: {exc}", status_code=502)
+        raise _wrap_gemini_error(exc, "Gemini AI summary failed")
 
     return {
         "project_id": project.id,
@@ -672,7 +687,7 @@ def run_chat_turn(
         raise
     except Exception as exc:
         logger.exception("Gemini chat failed: %s", exc)
-        raise AIServiceError(f"AI Assistant encountered an error: {exc}", status_code=502)
+        raise _wrap_gemini_error(exc, "AI Assistant encountered an error")
 
     assistant_msg = ChatMessage(
         conversation_id=convo.id,
