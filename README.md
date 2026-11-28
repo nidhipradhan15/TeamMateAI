@@ -152,7 +152,7 @@ Open `http://localhost:5173` in your browser.
 | `SECRET_KEY` | Random JWT signing secret (min 32+ chars) |
 | `DATABASE_URL` | PostgreSQL connection URI (`postgresql+psycopg://...`) |
 | `GEMINI_API_KEY` | Google Gemini API key from Google AI Studio |
-| `GEMINI_MODEL` | Default `gemini-2.5-flash` |
+| `GEMINI_MODEL` | Default `gemini-3.8-flash` |
 | `CORS_ORIGINS` | Comma-separated frontend origins (e.g. `https://your-app.vercel.app`) |
 | `FRONTEND_URL` | Public frontend URL used in invitation links |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL` | Optional SMTP settings; if omitted, invitations & alerts work in-app without claiming email delivery |

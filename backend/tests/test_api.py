@@ -237,7 +237,7 @@ def test_ai_structured_validation_and_missing_key_handling(client):
     class FakeClient:
         models = FakeModels()
 
-    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeClient(), "gemini-2.5-flash")):
+    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeClient(), "gemini-3.8-flash")):
         plan_resp = client.post(
             "/api/ai/generate-plan",
             json={
@@ -303,7 +303,7 @@ def test_ai_chatbot_tool_execution_and_conversation_memory(client):
         def __init__(self):
             self.models = FakeChatModels()
 
-    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeChatClient(), "gemini-2.5-flash")):
+    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeChatClient(), "gemini-3.8-flash")):
         chat_resp = client.post(
             "/api/ai/chat",
             json={"message": "Create a task called Design Login Page", "project_id": project["id"]},
