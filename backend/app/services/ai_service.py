@@ -46,6 +46,14 @@ class AIServiceError(Exception):
         self.status_code = status_code
 
 
+FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+
 def _get_gemini_client() -> Tuple[genai.Client, str]:
     settings = get_settings()
     if not settings.GEMINI_API_KEY or settings.GEMINI_API_KEY == "your-gemini-api-key-here":
@@ -53,8 +61,46 @@ def _get_gemini_client() -> Tuple[genai.Client, str]:
             "Google Gemini API key is not configured. Set GEMINI_API_KEY in backend/.env to enable AI features.",
             status_code=503,
         )
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+    client = genai.Client(
+        api_key=settings.GEMINI_API_KEY,
+        http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=2)),
+    )
     return client, settings.GEMINI_MODEL
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(code in msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND"))
+
+
+def _generate_with_fallback(
+    client: genai.Client,
+    primary_model: str,
+    *,
+    contents: Any,
+    config: Optional[types.GenerateContentConfig] = None,
+) -> Any:
+    models_to_try: List[str] = []
+    for candidate in [primary_model, *FALLBACK_MODELS]:
+        if candidate and candidate not in models_to_try:
+            models_to_try.append(candidate)
+
+    last_exc: Optional[Exception] = None
+    for idx, model_name in enumerate(models_to_try):
+        try:
+            kwargs: Dict[str, Any] = {"model": model_name, "contents": contents}
+            if config is not None:
+                kwargs["config"] = config
+            return client.models.generate_content(**kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if _is_retryable_model_error(exc) and idx < len(models_to_try) - 1:
+                logger.warning("Gemini model %s unavailable (%s); falling back to next model.", model_name, exc)
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("No Gemini models configured.")
 
 
 def _extract_usage(response: Any) -> Optional[Dict[str, Any]]:
@@ -86,8 +132,9 @@ def _wrap_gemini_error(exc: Exception, prefix: str = "Gemini AI request failed")
 def _generate_structured(prompt: str, schema_cls: Type[TModel]) -> TModel:
     client, model = _get_gemini_client()
     try:
-        response = client.models.generate_content(
-            model=model,
+        response = _generate_with_fallback(
+            client,
+            model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -368,7 +415,7 @@ def generate_project_summary_ai(db: Session, *, user: User, project_id: str) -> 
         risks_json=json.dumps(risks.model_dump(), indent=2),
     )
     try:
-        resp = client.models.generate_content(model=model, contents=prompt)
+        resp = _generate_with_fallback(client, model, contents=prompt)
         summary_md = resp.text or ""
     except Exception as exc:
         raise _wrap_gemini_error(exc, "Gemini AI summary failed")
@@ -641,7 +688,7 @@ def run_chat_turn(
     usage_data: Optional[Dict[str, Any]] = None
 
     try:
-        response = client.models.generate_content(model=model, contents=contents, config=config)
+        response = _generate_with_fallback(client, model, contents=contents, config=config)
         usage_data = _extract_usage(response)
 
         # Tool-calling loop (up to 4 iterations)
@@ -679,7 +726,7 @@ def run_chat_turn(
                 contents.append(response.candidates[0].content)
             contents.append(types.Content(role="user", parts=tool_response_parts))
 
-            response = client.models.generate_content(model=model, contents=contents, config=config)
+            response = _generate_with_fallback(client, model, contents=contents, config=config)
             usage_data = _extract_usage(response)
 
         reply_text = response.text or "I processed your request."
