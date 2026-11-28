@@ -1,0 +1,325 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def register_user(client, name: str, email: str, password: str = "StrongPass123!"):
+    resp = client.post(
+        "/api/auth/register",
+        json={
+            "full_name": name,
+            "email": email,
+            "password": password,
+            "confirm_password": password,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def auth_header(token: str):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_health_endpoint(client):
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+
+
+def test_auth_register_login_and_duplicate_prevention(client):
+    reg = register_user(client, "Aarav Sharma", "aarav@example.com")
+    assert reg["user"]["email"] == "aarav@example.com"
+    assert "access_token" in reg
+
+    dup = client.post(
+        "/api/auth/register",
+        json={
+            "full_name": "Aarav Duplicate",
+            "email": "aarav@example.com",
+            "password": "StrongPass123!",
+            "confirm_password": "StrongPass123!",
+        },
+    )
+    assert dup.status_code == 409
+
+    bad_login = client.post(
+        "/api/auth/login",
+        json={"email": "aarav@example.com", "password": "WrongPassword!"},
+    )
+    assert bad_login.status_code == 401
+
+    good_login = client.post(
+        "/api/auth/login",
+        json={"email": "aarav@example.com", "password": "StrongPass123!"},
+    )
+    assert good_login.status_code == 200
+    token = good_login.json()["access_token"]
+
+    unauth = client.get("/api/auth/me")
+    assert unauth.status_code == 401
+
+    me = client.get("/api/auth/me", headers=auth_header(token))
+    assert me.status_code == 200
+    assert me.json()["full_name"] == "Aarav Sharma"
+
+
+def test_team_project_task_permissions_and_workflow(client):
+    leader = register_user(client, "Rahul Leader", "rahul@example.com")
+    member = register_user(client, "Priya Member", "priya@example.com")
+    outsider = register_user(client, "Eve Outsider", "eve@example.com")
+
+    leader_hdr = auth_header(leader["access_token"])
+    member_hdr = auth_header(member["access_token"])
+    outsider_hdr = auth_header(outsider["access_token"])
+
+    # Create Team
+    team_resp = client.post(
+        "/api/teams",
+        json={"name": "AI Capstone Squad", "description": "Final year GenAI project"},
+        headers=leader_hdr,
+    )
+    assert team_resp.status_code == 201
+    team = team_resp.json()
+    assert team["my_role"] == "Team Leader"
+
+    # Invite Priya as Team Member
+    invite_resp = client.post(
+        f"/api/teams/{team['id']}/invite",
+        json={"email": "priya@example.com", "role": "Team Member", "expires_in_hours": 48},
+        headers=leader_hdr,
+    )
+    assert invite_resp.status_code == 201
+    invite_token = invite_resp.json()["token"]
+
+    # Priya joins via token
+    join_resp = client.post("/api/teams/join", json={"token": invite_token}, headers=member_hdr)
+    assert join_resp.status_code == 200
+    assert join_resp.json()["member_count"] == 2
+
+    # Team Member cannot create project
+    forbidden_proj = client.post(
+        "/api/projects",
+        json={"name": "Unauthorized Project", "team_id": team["id"]},
+        headers=member_hdr,
+    )
+    assert forbidden_proj.status_code == 403
+
+    # Team Leader creates project
+    deadline = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+    proj_resp = client.post(
+        "/api/projects",
+        json={
+            "name": "Hospital Management System",
+            "description": "Full-stack clinical scheduler",
+            "category": "Healthcare SaaS",
+            "team_id": team["id"],
+            "priority": "High",
+            "status": "Active",
+            "deadline": deadline,
+        },
+        headers=leader_hdr,
+    )
+    assert proj_resp.status_code == 201
+    project = proj_resp.json()
+
+    # Outsider cannot view project
+    assert client.get(f"/api/projects/{project['id']}", headers=outsider_hdr).status_code == 403
+
+    # Leader creates and assigns task to Priya
+    task_resp = client.post(
+        "/api/tasks",
+        json={
+            "project_id": project["id"],
+            "title": "Design PostgreSQL Schema",
+            "description": "Create normalized tables and Alembic migration",
+            "assigned_to": member["user"]["id"],
+            "priority": "High",
+            "estimated_effort_hours": 6.0,
+            "deadline": (datetime.now(timezone.utc) + timedelta(days=3)).isoformat(),
+        },
+        headers=leader_hdr,
+    )
+    assert task_resp.status_code == 201
+    task = task_resp.json()
+    assert task["assigned_to"] == member["user"]["id"]
+
+    # Priya receives notification
+    notifs = client.get("/api/notifications", headers=member_hdr).json()
+    assert any(n["type"] == "task_assigned" for n in notifs)
+
+    # Team Member cannot reassign task to someone else
+    reassign_forbidden = client.put(
+        f"/api/tasks/{task['id']}",
+        json={"assigned_to": leader["user"]["id"]},
+        headers=member_hdr,
+    )
+    assert reassign_forbidden.status_code == 403
+
+    # Team Member CAN update status of assigned task
+    status_resp = client.patch(
+        f"/api/tasks/{task['id']}/status",
+        json={"status": "Completed"},
+        headers=member_hdr,
+    )
+    assert status_resp.status_code == 200
+    assert status_resp.json()["status"] == "Completed"
+    assert status_resp.json()["completed_at"] is not None
+
+    # Dashboard & Report reflect real DB data (100% completed)
+    dash = client.get("/api/reports/dashboard", headers=leader_hdr).json()
+    assert dash["kpis"]["total_projects"] == 1
+    assert dash["kpis"]["completed_tasks"] == 1
+
+    proj_report = client.get(f"/api/reports/project/{project['id']}", headers=leader_hdr).json()
+    assert proj_report["completion_percentage"] == 100.0
+
+    # PDF & CSV export
+    csv_resp = client.get(f"/api/reports/project/{project['id']}/export/csv", headers=leader_hdr)
+    assert csv_resp.status_code == 200
+    assert "Design PostgreSQL Schema" in csv_resp.text
+
+    pdf_resp = client.get(f"/api/reports/project/{project['id']}/export/pdf", headers=leader_hdr)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content[:4] == b"%PDF"
+
+
+def test_ai_structured_validation_and_missing_key_handling(client):
+    leader = register_user(client, "AI Tester", "aitester@example.com")
+    hdr = auth_header(leader["access_token"])
+
+    # Without GEMINI_API_KEY, AI endpoint returns explicit 503 message
+    no_key_resp = client.post(
+        "/api/ai/generate-plan",
+        json={
+            "project_description": "Hospital Management System with 4 members in 20 days",
+            "team_size": 4,
+            "duration_days": 20,
+        },
+        headers=hdr,
+    )
+    assert no_key_resp.status_code == 503
+    assert "GEMINI_API_KEY" in no_key_resp.json()["detail"]
+
+    # Mocked Gemini client returns valid structured JSON validated by Pydantic
+    mock_plan_json = """
+    {
+      "summary": "20-day phased delivery plan for Hospital Management System.",
+      "phases": ["Phase 1: Architecture", "Phase 2: Core Modules", "Phase 3: Testing"],
+      "tasks": [
+        {
+          "title": "Design Patient Schema",
+          "description": "Define tables for patients and appointments",
+          "phase": "Phase 1: Architecture",
+          "priority": "High",
+          "estimated_hours": 6,
+          "duration_days": 2,
+          "dependencies": [],
+          "suggested_deadline": "2026-12-02"
+        }
+      ],
+      "milestones": [
+        {
+          "title": "Database Ready",
+          "description": "Schema and migrations complete",
+          "due_date": "2026-12-03"
+        }
+      ],
+      "schedule_notes": "Reserves 3 days for QA.",
+      "warnings": []
+    }
+    """
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            return SimpleNamespace(text=mock_plan_json, usage_metadata=None)
+
+    class FakeClient:
+        models = FakeModels()
+
+    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeClient(), "gemini-2.5-flash")):
+        plan_resp = client.post(
+            "/api/ai/generate-plan",
+            json={
+                "project_description": "Hospital Management System with 4 members in 20 days",
+                "team_size": 4,
+                "duration_days": 20,
+            },
+            headers=hdr,
+        )
+        assert plan_resp.status_code == 200
+        body = plan_resp.json()
+        assert len(body["phases"]) == 3
+        assert body["tasks"][0]["title"] == "Design Patient Schema"
+
+
+def test_ai_chatbot_tool_execution_and_conversation_memory(client):
+    leader = register_user(client, "Leader One", "leader1@example.com")
+    member = register_user(client, "Member Two", "member2@example.com")
+    leader_hdr = auth_header(leader["access_token"])
+    member_hdr = auth_header(member["access_token"])
+
+    team = client.post("/api/teams", json={"name": "AI Dev Team"}, headers=leader_hdr).json()
+    inv = client.post(
+        f"/api/teams/{team['id']}/invite",
+        json={"email": "member2@example.com", "role": "Team Member"},
+        headers=leader_hdr,
+    ).json()
+    client.post("/api/teams/join", json={"token": inv["token"]}, headers=member_hdr)
+
+    project = client.post(
+        "/api/projects",
+        json={"name": "E-Commerce Portal", "team_id": team["id"], "status": "Active"},
+        headers=leader_hdr,
+    ).json()
+
+    # Simulate Gemini returning a function call to create_task, then final text response
+    fc_call = SimpleNamespace(
+        name="create_task",
+        args={"title": "Design Login Page", "priority": "High", "project_id": project["id"]},
+    )
+    first_resp = SimpleNamespace(
+        function_calls=[fc_call],
+        candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=[]))],
+        text=None,
+        usage_metadata=None,
+    )
+    second_resp = SimpleNamespace(
+        function_calls=[],
+        candidates=[],
+        text="I created the task **Design Login Page** with High priority in E-Commerce Portal.",
+        usage_metadata=SimpleNamespace(prompt_token_count=120, candidates_token_count=24, total_token_count=144),
+    )
+
+    class FakeChatModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, **kwargs):
+            self.calls += 1
+            return first_resp if self.calls == 1 else second_resp
+
+    class FakeChatClient:
+        def __init__(self):
+            self.models = FakeChatModels()
+
+    with patch("app.services.ai_service._get_gemini_client", return_value=(FakeChatClient(), "gemini-2.5-flash")):
+        chat_resp = client.post(
+            "/api/ai/chat",
+            json={"message": "Create a task called Design Login Page", "project_id": project["id"]},
+            headers=leader_hdr,
+        )
+        assert chat_resp.status_code == 200, chat_resp.text
+        chat_data = chat_resp.json()
+        assert "create_task" in chat_data["tool_actions_executed"]
+        assert "Design Login Page" in chat_data["reply"]
+
+    # Verify task actually exists in DB
+    tasks = client.get(f"/api/tasks?project_id={project['id']}", headers=leader_hdr).json()
+    assert any(t["title"] == "Design Login Page" for t in tasks)
+
+    # Verify conversation persisted
+    convos = client.get("/api/ai/conversations", headers=leader_hdr).json()
+    assert len(convos) == 1
+    assert len(convos[0]["messages"]) == 2
+
