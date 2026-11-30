@@ -3,23 +3,46 @@ import api from '../services/api';
 
 const AuthContext = createContext(null);
 
+function readCachedUser() {
+  try {
+    const raw = localStorage.getItem('teammate_user');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const hasToken = Boolean(localStorage.getItem('teammate_token'));
+  const cachedUser = hasToken ? readCachedUser() : null;
+
+  const [user, setUser] = useState(cachedUser);
+  const [loading, setLoading] = useState(hasToken && !cachedUser);
+
+  const persistUser = (u) => {
+    setUser(u);
+    if (u) {
+      localStorage.setItem('teammate_user', JSON.stringify(u));
+    } else {
+      localStorage.removeItem('teammate_user');
+    }
+  };
 
   const fetchCurrentUser = async () => {
     const token = localStorage.getItem('teammate_token');
     if (!token) {
-      setUser(null);
+      persistUser(null);
       setLoading(false);
       return;
     }
     try {
       const { data } = await api.get('/auth/me');
-      setUser(data);
-    } catch {
-      localStorage.removeItem('teammate_token');
-      setUser(null);
+      persistUser(data);
+    } catch (err) {
+      if (err?.response?.status === 401) {
+        localStorage.removeItem('teammate_token');
+        persistUser(null);
+      }
     } finally {
       setLoading(false);
     }
@@ -32,24 +55,24 @@ export function AuthProvider({ children }) {
   const login = async (email, password) => {
     const { data } = await api.post('/auth/login', { email, password });
     localStorage.setItem('teammate_token', data.access_token);
-    setUser(data.user);
+    persistUser(data.user);
     return data.user;
   };
 
   const register = async (payload) => {
     const { data } = await api.post('/auth/register', payload);
     localStorage.setItem('teammate_token', data.access_token);
-    setUser(data.user);
+    persistUser(data.user);
     return data.user;
   };
 
   const logout = () => {
     localStorage.removeItem('teammate_token');
-    setUser(null);
+    persistUser(null);
   };
 
   const updateUser = (updated) => {
-    setUser(updated);
+    persistUser(updated);
   };
 
   return (
