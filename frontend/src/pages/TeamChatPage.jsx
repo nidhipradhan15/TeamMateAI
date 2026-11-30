@@ -24,33 +24,33 @@ import { formatDateTime } from '../utils/format';
 
 function VideoTile({ stream, name, avatarUrl, muted = false, audioOn = true, videoOn = true, isSelf = false }) {
   const videoRef = useRef(null);
+  const hasVideoTracks = Boolean(stream && stream.getVideoTracks().some((t) => t.enabled));
+  const showVideo = Boolean(stream && hasVideoTracks && videoOn);
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
+    const el = videoRef.current;
+    if (!el || !stream) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
     }
-  }, [stream]);
-
-  const hasVideoTracks = stream && stream.getVideoTracks().some((t) => t.enabled);
+    el.play().catch(() => {});
+  }, [stream, showVideo]);
 
   return (
     <div className="relative flex flex-col items-center justify-center rounded-2xl border border-[#2D3158] bg-[#15162B] overflow-hidden min-h-[190px] aspect-video">
-      {stream && hasVideoTracks && videoOn ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted={muted}
-          className={`h-full w-full object-cover ${isSelf ? '-scale-x-100' : ''}`}
-        />
-      ) : (
-        <>
-          {stream && <video ref={videoRef} autoPlay playsInline muted={muted} className="hidden" />}
-          <div className="flex flex-col items-center gap-2 p-4">
-            <Avatar name={name} src={avatarUrl} size="xl" />
-            <span className="text-xs font-semibold text-white">{name}</span>
-          </div>
-        </>
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={muted}
+        className={showVideo ? `h-full w-full object-cover ${isSelf ? '-scale-x-100' : ''}` : 'hidden'}
+      />
+
+      {!showVideo && (
+        <div className="flex flex-col items-center gap-2 p-4">
+          <Avatar name={name} src={avatarUrl} size="xl" />
+          <span className="text-xs font-semibold text-white">{name}</span>
+        </div>
       )}
 
       <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between">
@@ -73,6 +73,7 @@ export default function TeamChatPage() {
 
   const {
     teams,
+    wsStatusByTeam,
     onlineByTeam,
     callParticipantsByTeam,
     activeCall,
@@ -114,24 +115,32 @@ export default function TeamChatPage() {
   const members = activeTeam?.members || [];
   const onlineIds = new Set(onlineByTeam[activeTeam?.id] || []);
   const callParticipants = callParticipantsByTeam[activeTeam?.id] || [];
+  const wsStatus = wsStatusByTeam[activeTeam?.id] || 'connecting';
 
-  const loadMessages = async () => {
+  const loadMessages = async (silent = false) => {
     if (!activeTeam?.id) return;
-    setLoadingMsgs(true);
+    if (!silent) setLoadingMsgs(true);
     try {
       const qs = dmUserId ? `?dm_user_id=${encodeURIComponent(dmUserId)}` : '';
       const { data } = await api.get(`/team-chat/${activeTeam.id}/messages${qs}`);
       setMessages(data || []);
     } catch (err) {
-      toast(extractErrorMessage(err), 'error');
+      if (!silent) toast(extractErrorMessage(err), 'error');
     } finally {
-      setLoadingMsgs(false);
+      if (!silent) setLoadingMsgs(false);
     }
   };
 
   useEffect(() => {
-    loadMessages();
+    loadMessages(false);
   }, [activeTeam?.id, dmUserId]);
+
+  // Fallback message sync when WebSocket is disconnected or waking up
+  useEffect(() => {
+    if (!activeTeam?.id || wsStatus === 'connected') return;
+    const poll = setInterval(() => loadMessages(true), 4000);
+    return () => clearInterval(poll);
+  }, [activeTeam?.id, dmUserId, wsStatus]);
 
   useEffect(() => {
     const unsubMsg = subscribeMessages((incoming) => {
@@ -357,7 +366,18 @@ export default function TeamChatPage() {
                 <>
                   <Avatar name={dmPartner.full_name} src={dmPartner.avatar_url} size="sm" />
                   <div>
-                    <p className="text-sm font-bold text-slate-900 dark:text-white">{dmPartner.full_name}</p>
+                    <p className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>{dmPartner.full_name}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          wsStatus === 'connected'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                            : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                        }`}
+                      >
+                        {wsStatus === 'connected' ? 'Live' : 'Connecting...'}
+                      </span>
+                    </p>
                     <p className="text-[11px] text-slate-400">
                       {onlineIds.has(dmPartner.user_id) ? 'Online now' : 'Direct Message'}
                     </p>
@@ -369,8 +389,17 @@ export default function TeamChatPage() {
                     <Hash className="h-4 w-4" />
                   </div>
                   <div>
-                    <p className="text-sm font-bold text-slate-900 dark:text-white">
-                      {activeTeam?.name} · team-general
+                    <p className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <span>{activeTeam?.name} · team-general</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          wsStatus === 'connected'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                            : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                        }`}
+                      >
+                        {wsStatus === 'connected' ? 'Live' : 'Connecting...'}
+                      </span>
                     </p>
                     <p className="text-[11px] text-slate-400">{onlineIds.size} member(s) online</p>
                   </div>

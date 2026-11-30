@@ -25,33 +25,54 @@ function buildTeamWsUrl(teamId, token) {
   return `${proto}//${window.location.host}${cleanBase}/ws/teams/${teamId}?token=${encodeURIComponent(token)}`;
 }
 
+function describeMediaError(err) {
+  const name = err?.name || '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Camera/Mic permission was blocked. Allow access in your browser address bar.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Camera or mic is currently in use by another tab/app.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No camera or microphone device was detected.';
+  }
+  return 'Could not access camera/microphone.';
+}
+
 export function TeamCallProvider({ children }) {
   const { user } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
 
   const [teams, setTeams] = useState([]);
+  const [wsStatusByTeam, setWsStatusByTeam] = useState({});
   const [onlineByTeam, setOnlineByTeam] = useState({});
   const [callParticipantsByTeam, setCallParticipantsByTeam] = useState({});
   const [incomingCall, setIncomingCall] = useState(null);
 
-  // Active call state
-  const [activeCall, setActiveCall] = useState(null); // { teamId, mode, startedAt }
+  const [activeCall, setActiveCall] = useState(null);
   const [localStream, setLocalStream] = useState(null);
-  const [remoteStreams, setRemoteStreams] = useState({}); // peerUserId -> MediaStream
+  const [remoteStreams, setRemoteStreams] = useState({});
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
 
   const socketsRef = useRef({});
+  const reconnectTimersRef = useRef({});
   const peerConnsRef = useRef({});
   const pendingIceRef = useRef({});
   const localStreamRef = useRef(null);
   const screenTrackRef = useRef(null);
   const activeCallRef = useRef(null);
+  const dismissedInviteRef = useRef(new Set());
   const messageListenersRef = useRef(new Set());
   const typingListenersRef = useRef(new Set());
+  const userRef = useRef(user);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   useEffect(() => {
     activeCallRef.current = activeCall;
@@ -61,7 +82,6 @@ export function TeamCallProvider({ children }) {
     localStreamRef.current = localStream;
   }, [localStream]);
 
-  // Call duration timer
   useEffect(() => {
     if (!activeCall) {
       setCallSeconds(0);
@@ -175,7 +195,7 @@ export function TeamCallProvider({ children }) {
       } else if (data.type === 'typing') {
         typingListenersRef.current.forEach((cb) => cb(teamId, data));
       } else if (data.type === 'call_invite') {
-        if (!activeCallRef.current) {
+        if (!activeCallRef.current && data.from_user?.user_id !== userRef.current?.id) {
           setIncomingCall({
             teamId: data.team_id || teamId,
             fromUser: data.from_user,
@@ -187,7 +207,7 @@ export function TeamCallProvider({ children }) {
       } else if (data.type === 'call_peer_joined') {
         setCallParticipantsByTeam((prev) => ({ ...prev, [teamId]: data.call_participants || [] }));
         const peerId = data.participant?.user_id;
-        if (activeCallRef.current?.teamId === teamId && peerId && peerId !== user?.id) {
+        if (activeCallRef.current?.teamId === teamId && peerId && peerId !== userRef.current?.id) {
           try {
             const pc = createPeerConnection(teamId, peerId);
             const offer = await pc.createOffer();
@@ -257,20 +277,68 @@ export function TeamCallProvider({ children }) {
           try {
             await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
           } catch {
-            // ignore stale candidate
+            // ignore
           }
         } else if (data.candidate) {
           pendingIceRef.current[peerId] = [...(pendingIceRef.current[peerId] || []), data.candidate];
         }
       }
     },
-    [closePeerConnection, createPeerConnection, sendWs, toast, user?.id]
+    [closePeerConnection, createPeerConnection, sendWs, toast]
   );
 
-  // Maintain WebSocket connections for the authenticated user's teams
+  const openSocketForTeam = useCallback(
+    (teamId) => {
+      const token = localStorage.getItem('teammate_token');
+      if (!userRef.current || !token) return;
+      if (socketsRef.current[teamId] && socketsRef.current[teamId].readyState <= WebSocket.OPEN) {
+        return;
+      }
+
+      setWsStatusByTeam((prev) => ({ ...prev, [teamId]: 'connecting' }));
+      const ws = new WebSocket(buildTeamWsUrl(teamId, token));
+      socketsRef.current[teamId] = ws;
+
+      let heartbeat = null;
+
+      ws.onopen = () => {
+        setWsStatusByTeam((prev) => ({ ...prev, [teamId]: 'connected' }));
+        heartbeat = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 20000);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          handleSignalEvent(teamId, payload);
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = () => {
+        if (heartbeat) clearInterval(heartbeat);
+        if (socketsRef.current[teamId] === ws) {
+          delete socketsRef.current[teamId];
+          setWsStatusByTeam((prev) => ({ ...prev, [teamId]: 'disconnected' }));
+          if (userRef.current) {
+            clearTimeout(reconnectTimersRef.current[teamId]);
+            reconnectTimersRef.current[teamId] = setTimeout(() => {
+              openSocketForTeam(teamId);
+            }, 3000);
+          }
+        }
+      };
+    },
+    [handleSignalEvent]
+  );
+
   const refreshTeamsAndSockets = useCallback(async () => {
     const token = localStorage.getItem('teammate_token');
-    if (!user || !token) return;
+    if (!userRef.current || !token) return;
     try {
       const { data } = await api.get('/teams');
       const teamList = data || [];
@@ -285,75 +353,97 @@ export function TeamCallProvider({ children }) {
       });
 
       teamList.forEach((team) => {
-        if (socketsRef.current[team.id]) return;
-        const connectWs = () => {
-          const currentToken = localStorage.getItem('teammate_token');
-          if (!currentToken) return;
-          const ws = new WebSocket(buildTeamWsUrl(team.id, currentToken));
-          socketsRef.current[team.id] = ws;
-
-          const heartbeat = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ping' }));
-            }
-          }, 25000);
-
-          ws.onmessage = (event) => {
-            try {
-              const payload = JSON.parse(event.data);
-              handleSignalEvent(team.id, payload);
-            } catch {
-              // ignore non-json
-            }
-          };
-
-          ws.onclose = () => {
-            clearInterval(heartbeat);
-            if (socketsRef.current[team.id] === ws) {
-              delete socketsRef.current[team.id];
-            }
-          };
-        };
-        connectWs();
+        openSocketForTeam(team.id);
       });
     } catch {
-      // ignore if unauthenticated
+      // ignore
     }
-  }, [handleSignalEvent, user]);
+  }, [openSocketForTeam]);
 
   useEffect(() => {
     if (!user) {
       cleanupCall(false);
+      Object.values(reconnectTimersRef.current).forEach((t) => clearTimeout(t));
+      reconnectTimersRef.current = {};
       Object.values(socketsRef.current).forEach((ws) => ws?.close());
       socketsRef.current = {};
       setTeams([]);
+      setWsStatusByTeam({});
       return;
     }
+
     refreshTeamsAndSockets();
-    const poll = setInterval(refreshTeamsAndSockets, 45000);
+    const teamTimer = setInterval(refreshTeamsAndSockets, 30000);
+
+    // Fallback poll for call invites / presence if WebSocket was waking up
+    const invitePoll = setInterval(async () => {
+      const list = teamsRef.current;
+      for (const team of list) {
+        try {
+          const { data } = await api.get(`/team-chat/${team.id}/online`);
+          setOnlineByTeam((prev) => ({ ...prev, [team.id]: data.online_users || [] }));
+          setCallParticipantsByTeam((prev) => ({ ...prev, [team.id]: data.call_participants || [] }));
+          const inv = data.pending_invite;
+          if (inv && !activeCallRef.current) {
+            const key = `${inv.team_id}:${inv.from_user?.user_id}`;
+            if (!dismissedInviteRef.current.has(key)) {
+              setIncomingCall(inv);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000);
+
     return () => {
-      clearInterval(poll);
+      clearInterval(teamTimer);
+      clearInterval(invitePoll);
     };
   }, [user, refreshTeamsAndSockets, cleanupCall]);
 
+  const teamsRef = useRef([]);
+  useEffect(() => {
+    teamsRef.current = teams;
+  }, [teams]);
+
   const acquireMedia = async (mode) => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast('Browser media devices API unavailable (requires HTTPS or localhost).', 'error');
+      return { stream: new MediaStream(), hasAudio: false, hasVideo: false };
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
         video: mode === 'video',
       });
       return { stream, hasAudio: true, hasVideo: mode === 'video' };
-    } catch {
+    } catch (firstErr) {
+      const reason = describeMediaError(firstErr);
       if (mode === 'video') {
         try {
           const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          toast('Camera unavailable — joined with audio only.', 'info');
+          toast(`${reason} Joined with audio only.`, 'info');
           return { stream: audioOnly, hasAudio: true, hasVideo: false };
         } catch {
-          // continue below
+          try {
+            const videoOnly = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+            toast('Microphone unavailable — joined with camera only.', 'info');
+            return { stream: videoOnly, hasAudio: false, hasVideo: true };
+          } catch {
+            // fall through
+          }
+        }
+      } else {
+        try {
+          const audioRetry = await navigator.mediaDevices.getUserMedia({ audio: true });
+          return { stream: audioRetry, hasAudio: true, hasVideo: false };
+        } catch {
+          // fall through
         }
       }
-      toast('Microphone/camera permission denied or unavailable. Joined in listen-only mode.', 'info');
+      toast(`${reason} Joined in listen-only mode.`, 'error');
       return { stream: new MediaStream(), hasAudio: false, hasVideo: false };
     }
   };
@@ -389,11 +479,17 @@ export function TeamCallProvider({ children }) {
         mode,
       });
       try {
-        await api.post(`/team-chat/${teamId}/messages`, {
-          content: `Started a ${mode} call`,
-          recipient_id: targetUserId,
-          message_type: 'call_event',
-        });
+        await Promise.all([
+          api.post(`/team-chat/${teamId}/call-invite`, {
+            mode,
+            target_user_id: targetUserId,
+          }),
+          api.post(`/team-chat/${teamId}/messages`, {
+            content: `Started a ${mode} call`,
+            recipient_id: targetUserId,
+            message_type: 'call_event',
+          }),
+        ]);
       } catch {
         // non-blocking
       }
@@ -403,6 +499,7 @@ export function TeamCallProvider({ children }) {
   const acceptIncomingCall = async (modeOverride) => {
     if (!incomingCall) return;
     const { teamId, mode } = incomingCall;
+    dismissedInviteRef.current.add(`${teamId}:${incomingCall.fromUser?.user_id}`);
     await startOrJoinCall({
       teamId,
       mode: modeOverride || mode,
@@ -413,6 +510,7 @@ export function TeamCallProvider({ children }) {
 
   const declineIncomingCall = () => {
     if (!incomingCall) return;
+    dismissedInviteRef.current.add(`${incomingCall.teamId}:${incomingCall.fromUser?.user_id}`);
     sendWs(incomingCall.teamId, {
       type: 'call_decline',
       target_user_id: incomingCall.fromUser?.user_id,
@@ -423,6 +521,10 @@ export function TeamCallProvider({ children }) {
   const toggleMute = () => {
     if (!localStreamRef.current || !activeCallRef.current) return;
     const tracks = localStreamRef.current.getAudioTracks();
+    if (tracks.length === 0) {
+      toast('No microphone track available.', 'info');
+      return;
+    }
     const next = !audioEnabled;
     tracks.forEach((t) => {
       t.enabled = next;
@@ -437,8 +539,7 @@ export function TeamCallProvider({ children }) {
 
   const toggleCamera = async () => {
     if (!activeCallRef.current) return;
-    const stream = localStreamRef.current;
-    if (!stream) return;
+    const stream = localStreamRef.current || new MediaStream();
 
     const existingVideo = stream.getVideoTracks();
     if (existingVideo.length > 0) {
@@ -460,19 +561,35 @@ export function TeamCallProvider({ children }) {
       const [track] = camStream.getVideoTracks();
       if (track) {
         stream.addTrack(track);
-        Object.values(peerConnsRef.current).forEach((pc) => {
-          pc.addTrack(track, stream);
-        });
-        setLocalStream(new MediaStream(stream.getTracks()));
+        const updatedStream = new MediaStream(stream.getTracks());
+        localStreamRef.current = updatedStream;
+        setLocalStream(updatedStream);
         setVideoEnabled(true);
+
+        for (const [peerId, pc] of Object.entries(peerConnsRef.current)) {
+          const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (sender) {
+            await sender.replaceTrack(track);
+          } else {
+            pc.addTrack(track, updatedStream);
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            sendWs(activeCallRef.current.teamId, {
+              type: 'webrtc_offer',
+              target_user_id: peerId,
+              sdp: pc.localDescription,
+            });
+          }
+        }
+
         sendWs(activeCallRef.current.teamId, {
           type: 'media_state',
           audio: audioEnabled,
           video: true,
         });
       }
-    } catch {
-      toast('Could not access camera.', 'error');
+    } catch (err) {
+      toast(describeMediaError(err), 'error');
     }
   };
 
@@ -541,6 +658,7 @@ export function TeamCallProvider({ children }) {
     <TeamCallContext.Provider
       value={{
         teams,
+        wsStatusByTeam,
         onlineByTeam,
         callParticipantsByTeam,
         activeCall,
@@ -564,9 +682,8 @@ export function TeamCallProvider({ children }) {
     >
       {children}
 
-      {/* Global Incoming Call Ringing Modal */}
       {incomingCall && (
-        <div className="fixed bottom-6 right-6 z-50 w-80 rounded-2xl border border-[#6257E8]/40 bg-white dark:bg-[#1D1F3A] p-4 shadow-2xl animate-in">
+        <div className="fixed bottom-6 right-6 z-50 w-80 rounded-2xl border border-[#6257E8]/40 bg-white dark:bg-[#1D1F3A] p-4 shadow-2xl">
           <div className="flex items-center gap-3">
             <Avatar
               name={incomingCall.fromUser?.full_name}
@@ -608,7 +725,6 @@ export function TeamCallProvider({ children }) {
         </div>
       )}
 
-      {/* Floating Mini Call Bar when user navigates outside /chat while on a call */}
       {activeCall && !window.location.pathname.startsWith('/chat') && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 rounded-2xl border border-[#6257E8]/40 bg-[#15162B] px-4 py-2.5 text-white shadow-2xl">
           <span className="h-2.5 w-2.5 rounded-full bg-[#22C55E] animate-pulse" />

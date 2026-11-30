@@ -408,3 +408,29 @@ def test_team_chat_messages_and_permissions(client):
     assert online_resp.status_code == 200
     assert "online_users" in online_resp.json()
 
+    # Call invite endpoint creates incoming_call notification and pending_invite fallback
+    call_resp = client.post(
+        f"/api/team-chat/{team['id']}/call-invite",
+        json={"mode": "video", "target_user_id": member["user"]["id"]},
+        headers=leader_hdr,
+    )
+    assert call_resp.status_code == 200
+    assert call_resp.json()["notified_count"] == 1
+
+    member_notifs = client.get("/api/notifications", headers=member_hdr).json()
+    assert any(n["type"] == "incoming_call" for n in member_notifs)
+
+    pending_resp = client.get(f"/api/team-chat/{team['id']}/online", headers=member_hdr).json()
+    assert pending_resp["pending_invite"]["from_user"]["user_id"] == leader["user"]["id"]
+    assert pending_resp["pending_invite"]["mode"] == "video"
+
+    # WebSocket real-time signaling & presence handshake
+    with client.websocket_connect(f"/api/ws/teams/{team['id']}?token={leader['access_token']}") as ws_leader:
+        presence_msg = ws_leader.receive_json()
+        assert presence_msg["type"] == "presence"
+        assert leader["user"]["id"] in presence_msg["online_users"]
+
+        ws_leader.send_json({"type": "ping"})
+        pong = ws_leader.receive_json()
+        assert pong["type"] == "pong"
+

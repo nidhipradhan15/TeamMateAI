@@ -1,12 +1,14 @@
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from pydantic import BaseModel
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user, get_team_membership
 from app.core.security import decode_access_token
-from app.database.session import SessionLocal, get_db
+from app.database.session import get_db
 from app.models.collaboration import TeamMessage
 from app.models.team import TeamMember
 from app.models.user import User
@@ -16,14 +18,21 @@ from app.utils.notifications import create_notification
 router = APIRouter(tags=["Team Communication"])
 
 
+class CallInviteRequest(BaseModel):
+    mode: str = "video"
+    target_user_id: Optional[str] = None
+
+
 class TeamConnectionManager:
     """In-memory WebSocket connection registry for real-time team chat & WebRTC call signaling."""
 
     def __init__(self):
         # team_id -> user_id -> set of active WebSocket connections
         self.connections: Dict[str, Dict[str, Set[WebSocket]]] = defaultdict(lambda: defaultdict(set))
-        # team_id -> set of user_ids currently in an active call
+        # team_id -> user_id -> participant dict
         self.active_calls: Dict[str, Dict[str, dict]] = defaultdict(dict)
+        # team_id -> list of recent call invite dicts (expires after 45s) for REST fallback
+        self.recent_invites: Dict[str, List[dict]] = defaultdict(list)
 
     async def connect(self, team_id: str, user_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -40,16 +49,54 @@ class TeamConnectionManager:
                 self.active_calls[team_id].pop(user_id, None)
                 await self.broadcast_to_team(
                     team_id,
-                    {"type": "call_peer_left", "user_id": user_id},
+                    {
+                        "type": "call_peer_left",
+                        "user_id": user_id,
+                        "call_participants": list(self.active_calls.get(team_id, {}).values()),
+                    },
                 )
         if not self.connections.get(team_id):
             self.connections.pop(team_id, None)
-            self.active_calls.pop(team_id, None)
+            if not self.active_calls.get(team_id):
+                self.active_calls.pop(team_id, None)
         else:
             await self.broadcast_presence(team_id)
 
     def online_user_ids(self, team_id: str) -> List[str]:
         return list(self.connections.get(team_id, {}).keys())
+
+    def record_invite(self, team_id: str, from_user: dict, mode: str, target_user_id: Optional[str]) -> None:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=45)
+        self.recent_invites[team_id] = [
+            inv for inv in self.recent_invites.get(team_id, [])
+            if inv["created_at"] > cutoff and inv["from_user"]["user_id"] != from_user["user_id"]
+        ]
+        self.recent_invites[team_id].append(
+            {
+                "team_id": team_id,
+                "from_user": from_user,
+                "mode": mode,
+                "target_user_id": target_user_id,
+                "created_at": now,
+            }
+        )
+
+    def get_pending_invite_for(self, team_id: str, user_id: str) -> Optional[dict]:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(seconds=45)
+        fresh = [inv for inv in self.recent_invites.get(team_id, []) if inv["created_at"] > cutoff]
+        self.recent_invites[team_id] = fresh
+        for inv in reversed(fresh):
+            if inv["from_user"]["user_id"] == user_id:
+                continue
+            if inv["target_user_id"] is None or inv["target_user_id"] == user_id:
+                return {
+                    "team_id": inv["team_id"],
+                    "from_user": inv["from_user"],
+                    "mode": inv["mode"],
+                }
+        return None
 
     async def send_to_user(self, team_id: str, user_id: str, payload: dict) -> None:
         sockets = list(self.connections.get(team_id, {}).get(user_id, set()))
@@ -185,6 +232,57 @@ async def send_team_message(
     return out
 
 
+@router.post("/team-chat/{team_id}/call-invite", status_code=status.HTTP_200_OK)
+async def send_call_invite_notification(
+    team_id: str,
+    payload: CallInviteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    get_team_membership(db, team_id, current_user.id)
+    mode = payload.mode if payload.mode in ("audio", "video") else "video"
+    user_info = {
+        "user_id": current_user.id,
+        "full_name": current_user.full_name,
+        "avatar_url": current_user.avatar_url,
+    }
+
+    manager.record_invite(team_id, user_info, mode, payload.target_user_id)
+
+    if payload.target_user_id:
+        target_ids = [payload.target_user_id] if payload.target_user_id != current_user.id else []
+    else:
+        target_ids = [
+            tm.user_id
+            for tm in db.query(TeamMember).filter(TeamMember.team_id == team_id).all()
+            if tm.user_id != current_user.id
+        ]
+
+    for uid in target_ids:
+        create_notification(
+            db,
+            user_id=uid,
+            notif_type="incoming_call",
+            title=f"Incoming {mode} call from {current_user.full_name}",
+            message=f"{current_user.full_name} is calling in Team Chat. Click to join.",
+            link=f"/chat?teamId={team_id}",
+        )
+    db.commit()
+
+    invite_event = {
+        "type": "call_invite",
+        "team_id": team_id,
+        "from_user": user_info,
+        "mode": mode,
+    }
+    if payload.target_user_id:
+        await manager.send_to_user(team_id, payload.target_user_id, invite_event)
+    else:
+        await manager.broadcast_to_team(team_id, invite_event, exclude_user_id=current_user.id)
+
+    return {"notified_count": len(target_ids)}
+
+
 @router.get("/team-chat/{team_id}/online")
 def get_team_online_status(
     team_id: str,
@@ -195,18 +293,23 @@ def get_team_online_status(
     return {
         "online_users": manager.online_user_ids(team_id),
         "call_participants": list(manager.active_calls.get(team_id, {}).values()),
+        "pending_invite": manager.get_pending_invite_for(team_id, current_user.id),
     }
 
 
 @router.websocket("/ws/teams/{team_id}")
-async def team_websocket(websocket: WebSocket, team_id: str, token: str = Query(...)):
+async def team_websocket(
+    websocket: WebSocket,
+    team_id: str,
+    token: str = Query(...),
+    db: Session = Depends(get_db),
+):
     payload = decode_access_token(token)
     if not payload or "sub" not in payload:
         await websocket.close(code=4001)
         return
 
     user_id = str(payload["sub"])
-    db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
         membership = (
@@ -223,6 +326,7 @@ async def team_websocket(websocket: WebSocket, team_id: str, token: str = Query(
             "avatar_url": user.avatar_url,
         }
     finally:
+        # Release DB connection before keeping WebSocket open
         db.close()
 
     await manager.connect(team_id, user_id, websocket)
@@ -270,11 +374,13 @@ async def team_websocket(websocket: WebSocket, team_id: str, token: str = Query(
 
             elif msg_type == "call_invite":
                 target_id = data.get("target_user_id")
+                mode = data.get("mode", "video")
+                manager.record_invite(team_id, user_info, mode, target_id)
                 invite_event = {
                     "type": "call_invite",
                     "team_id": team_id,
                     "from_user": user_info,
-                    "mode": data.get("mode", "video"),
+                    "mode": mode,
                 }
                 if target_id:
                     await manager.send_to_user(team_id, target_id, invite_event)
