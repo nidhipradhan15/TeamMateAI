@@ -366,12 +366,41 @@ def test_team_chat_messages_and_permissions(client):
         headers=leader_hdr,
     )
     assert msg_resp.status_code == 201, msg_resp.text
-    assert msg_resp.json()["sender_name"] == "Chat Leader"
+    first_msg = msg_resp.json()
+    assert first_msg["sender_name"] == "Chat Leader"
 
-    # Member sees channel message
+    # Reply to specific message + send a GIF
+    reply_resp = client.post(
+        f"/api/team-chat/{team['id']}/messages",
+        json={"content": "Yes, joining now!", "reply_to_id": first_msg["id"]},
+        headers=member_hdr,
+    )
+    assert reply_resp.status_code == 201, reply_resp.text
+    assert reply_resp.json()["reply_to"]["id"] == first_msg["id"]
+    assert reply_resp.json()["reply_to"]["sender_name"] == "Chat Leader"
+
+    gif_resp = client.post(
+        f"/api/team-chat/{team['id']}/messages",
+        json={
+            "content": "Party",
+            "message_type": "gif",
+            "gif_url": "https://fonts.gstatic.com/s/e/notoemoji/latest/1f389/512.gif",
+        },
+        headers=leader_hdr,
+    )
+    assert gif_resp.status_code == 201, gif_resp.text
+    assert gif_resp.json()["message_type"] == "gif"
+
+    # Member sees all 3 channel messages and marks channel as read
     list_resp = client.get(f"/api/team-chat/{team['id']}/messages", headers=member_hdr)
     assert list_resp.status_code == 200
-    assert len(list_resp.json()) == 1
+    assert len(list_resp.json()) == 3
+
+    read_resp = client.post(f"/api/team-chat/{team['id']}/read", json={}, headers=member_hdr)
+    assert read_resp.status_code == 200
+    receipts = client.get(f"/api/team-chat/{team['id']}/receipts", headers=leader_hdr).json()
+    assert len(receipts) == 1
+    assert receipts[0]["user_id"] == member["user"]["id"]
 
     # Direct message creates notification and is isolated from general channel
     dm_resp = client.post(
@@ -389,8 +418,21 @@ def test_team_chat_messages_and_permissions(client):
     assert len(dm_list.json()) == 1
     assert dm_list.json()[0]["content"] == "Can you check the API logs?"
 
-    # General channel still has only 1 message
-    assert len(client.get(f"/api/team-chat/{team['id']}/messages", headers=member_hdr).json()) == 1
+    # General channel still has only the 3 channel messages (DM is isolated)
+    assert len(client.get(f"/api/team-chat/{team['id']}/messages", headers=member_hdr).json()) == 3
+
+    # DM read receipt works and is visible to leader
+    assert client.post(
+        f"/api/team-chat/{team['id']}/read",
+        json={"dm_user_id": leader["user"]["id"]},
+        headers=member_hdr,
+    ).status_code == 200
+    dm_receipts = client.get(
+        f"/api/team-chat/{team['id']}/receipts?dm_user_id={member['user']['id']}",
+        headers=leader_hdr,
+    ).json()
+    assert len(dm_receipts) == 1
+    assert dm_receipts[0]["user_id"] == member["user"]["id"]
 
     # Outsider is forbidden from reading or posting
     assert client.get(f"/api/team-chat/{team['id']}/messages", headers=outsider_hdr).status_code == 403

@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  Check,
+  CheckCheck,
   Hash,
+  Image as ImageIcon,
   MessageSquare,
   Mic,
   MicOff,
@@ -9,10 +12,13 @@ import {
   Phone,
   PhoneCall,
   PhoneOff,
+  Reply,
   Send,
+  Smile,
   Users,
   Video,
   VideoOff,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTeamCall } from '../context/TeamCallContext';
@@ -20,6 +26,7 @@ import { useToast } from '../context/ToastContext';
 import api, { extractErrorMessage } from '../services/api';
 import Avatar from '../components/common/Avatar';
 import EmptyState from '../components/common/EmptyState';
+import { EmojiPickerPopover, GifPickerPopover } from '../components/chat/EmojiGifPickers';
 import { formatDateTime } from '../utils/format';
 
 function VideoTile({ stream, name, avatarUrl, muted = false, audioOn = true, videoOn = true, isSelf = false }) {
@@ -92,17 +99,25 @@ export default function TeamChatPage() {
     toggleScreenShare,
     subscribeMessages,
     subscribeTyping,
+    subscribeReceipts,
   } = useTeamCall();
 
   const [selectedTeamId, setSelectedTeamId] = useState(searchParams.get('teamId') || '');
   const [dmUserId, setDmUserId] = useState(searchParams.get('dm') || null);
   const [messages, setMessages] = useState([]);
+  const [receipts, setReceipts] = useState([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [typingUser, setTypingUser] = useState(null);
 
+  const [replyTarget, setReplyTarget] = useState(null);
+  const [pickerOpen, setPickerOpen] = useState(null); // null | 'emoji' | 'gif'
+  const [highlightedId, setHighlightedId] = useState(null);
+
   const bottomRef = useRef(null);
+  const inputRef = useRef(null);
+  const msgRefs = useRef({});
   const typingTimerRef = useRef(null);
 
   useEffect(() => {
@@ -117,30 +132,62 @@ export default function TeamChatPage() {
   const callParticipants = callParticipantsByTeam[activeTeam?.id] || [];
   const wsStatus = wsStatusByTeam[activeTeam?.id] || 'connecting';
 
-  const loadMessages = async (silent = false) => {
-    if (!activeTeam?.id) return;
-    if (!silent) setLoadingMsgs(true);
+  const markAsRead = useCallback(async () => {
+    if (!activeTeam?.id || document.hidden) return;
     try {
-      const qs = dmUserId ? `?dm_user_id=${encodeURIComponent(dmUserId)}` : '';
-      const { data } = await api.get(`/team-chat/${activeTeam.id}/messages${qs}`);
-      setMessages(data || []);
-    } catch (err) {
-      if (!silent) toast(extractErrorMessage(err), 'error');
-    } finally {
-      if (!silent) setLoadingMsgs(false);
+      await api.post(`/team-chat/${activeTeam.id}/read`, {
+        dm_user_id: dmUserId || null,
+      });
+    } catch {
+      // ignore non-blocking read sync
     }
-  };
-
-  useEffect(() => {
-    loadMessages(false);
   }, [activeTeam?.id, dmUserId]);
 
-  // Fallback message sync when WebSocket is disconnected or waking up
+  const loadChatState = useCallback(
+    async (silent = false) => {
+      if (!activeTeam?.id) return;
+      if (!silent) setLoadingMsgs(true);
+      try {
+        const qs = dmUserId ? `?dm_user_id=${encodeURIComponent(dmUserId)}` : '';
+        const [msgRes, recRes] = await Promise.all([
+          api.get(`/team-chat/${activeTeam.id}/messages${qs}`),
+          api.get(`/team-chat/${activeTeam.id}/receipts${qs}`),
+        ]);
+        setMessages(msgRes.data || []);
+        setReceipts(recRes.data || []);
+        markAsRead();
+      } catch (err) {
+        if (!silent) toast(extractErrorMessage(err), 'error');
+      } finally {
+        if (!silent) setLoadingMsgs(false);
+      }
+    },
+    [activeTeam?.id, dmUserId, markAsRead, toast]
+  );
+
+  useEffect(() => {
+    setReplyTarget(null);
+    setPickerOpen(null);
+    loadChatState(false);
+  }, [activeTeam?.id, dmUserId, loadChatState]);
+
+  // Mark as read when window regains focus
+  useEffect(() => {
+    const onFocus = () => markAsRead();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [markAsRead]);
+
+  // Fallback message & receipt sync when WebSocket is disconnected or waking up
   useEffect(() => {
     if (!activeTeam?.id || wsStatus === 'connected') return;
-    const poll = setInterval(() => loadMessages(true), 4000);
+    const poll = setInterval(() => loadChatState(true), 4000);
     return () => clearInterval(poll);
-  }, [activeTeam?.id, dmUserId, wsStatus]);
+  }, [activeTeam?.id, wsStatus, loadChatState]);
 
   useEffect(() => {
     const unsubMsg = subscribeMessages((incoming) => {
@@ -153,6 +200,9 @@ export default function TeamChatPage() {
 
       if (belongsToChannel || belongsToDm) {
         setMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+        if (incoming.sender_id !== user?.id) {
+          markAsRead();
+        }
       }
     });
 
@@ -169,36 +219,83 @@ export default function TeamChatPage() {
       }
     });
 
+    const unsubReceipt = subscribeReceipts((teamId, data) => {
+      if (!activeTeam || teamId !== activeTeam.id || !data.receipt) return;
+      const isChannelMatch = !dmUserId && !data.dm_user_id;
+      const isDmMatch = dmUserId && data.receipt.user_id === dmUserId && data.dm_user_id === user?.id;
+      if (!isChannelMatch && !isDmMatch) return;
+
+      setReceipts((prev) => {
+        const idx = prev.findIndex((r) => r.user_id === data.receipt.user_id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = data.receipt;
+          return copy;
+        }
+        return [...prev, data.receipt];
+      });
+    });
+
     return () => {
       unsubMsg();
       unsubTyping();
+      unsubReceipt();
     };
-  }, [activeTeam?.id, dmUserId, subscribeMessages, subscribeTyping, user?.id]);
+  }, [activeTeam?.id, dmUserId, subscribeMessages, subscribeTyping, subscribeReceipts, user?.id, markAsRead]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, typingUser]);
+  }, [messages.length, typingUser]);
 
-  const handleSend = async (e) => {
-    e.preventDefault();
-    if (!text.trim() || !activeTeam || sending) return;
-    const content = text.trim();
-    setText('');
+  const submitMessage = async ({ content, messageType = 'text', gifUrl = null }) => {
+    if (!activeTeam || sending) return;
     setSending(true);
     try {
       const { data } = await api.post(`/team-chat/${activeTeam.id}/messages`, {
         content,
         recipient_id: dmUserId || null,
-        message_type: 'text',
+        reply_to_id: replyTarget?.id || null,
+        message_type: messageType,
+        gif_url: gifUrl,
       });
       setMessages((prev) => (prev.some((m) => m.id === data.id) ? prev : [...prev, data]));
+      setReplyTarget(null);
+      setPickerOpen(null);
       sendWs(activeTeam.id, { type: 'typing', recipient_id: dmUserId || null, is_typing: false });
     } catch (err) {
-      setText(content);
+      if (messageType === 'text') setText(content);
       toast(extractErrorMessage(err, 'Failed to send message'), 'error');
     } finally {
       setSending(false);
     }
+  };
+
+  const handleSend = async (e) => {
+    e.preventDefault();
+    if (!text.trim()) return;
+    const content = text.trim();
+    setText('');
+    await submitMessage({ content, messageType: 'text' });
+  };
+
+  const handleSendGif = async (gifUrl, title) => {
+    await submitMessage({ content: title || 'GIF', messageType: 'gif', gifUrl });
+  };
+
+  const handleInsertEmoji = (emoji) => {
+    const el = inputRef.current;
+    if (!el) {
+      setText((prev) => prev + emoji);
+      return;
+    }
+    const start = el.selectionStart ?? text.length;
+    const end = el.selectionEnd ?? text.length;
+    const next = text.slice(0, start) + emoji + text.slice(end);
+    setText(next);
+    setTimeout(() => {
+      el.focus();
+      el.setSelectionRange(start + emoji.length, start + emoji.length);
+    }, 0);
   };
 
   const handleInputChange = (val) => {
@@ -206,6 +303,21 @@ export default function TeamChatPage() {
     if (activeTeam) {
       sendWs(activeTeam.id, { type: 'typing', recipient_id: dmUserId || null, is_typing: Boolean(val.trim()) });
     }
+  };
+
+  const scrollToMessage = (msgId) => {
+    const target = msgRefs.current[msgId];
+    if (!target) return;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedId(msgId);
+    setTimeout(() => setHighlightedId(null), 1600);
+  };
+
+  const getSeenReadersForMessage = (msg) => {
+    const msgTime = new Date(msg.created_at).getTime();
+    return receipts.filter(
+      (r) => r.user_id !== msg.sender_id && new Date(r.last_read_at).getTime() >= msgTime
+    );
   };
 
   if (teams.length === 0) {
@@ -226,6 +338,10 @@ export default function TeamChatPage() {
   const dmPartner = dmUserId ? members.find((m) => m.user_id === dmUserId)?.user : null;
   const inThisTeamCall = activeCall?.teamId === activeTeam?.id;
 
+  // Determine the latest message that was seen by teammates so we can show "Seen by ..." cleanly
+  const lastMyMessage = [...messages].reverse().find((m) => m.sender_id === user?.id && m.message_type !== 'call_event');
+  const lastMySeenBy = lastMyMessage ? getSeenReadersForMessage(lastMyMessage) : [];
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -234,7 +350,7 @@ export default function TeamChatPage() {
             Team Chat &amp; Calls
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Real-time team messaging, direct messages, and peer-to-peer audio/video calls
+            Real-time team messaging, replies, emojis, GIFs, read receipts, and video/audio calls
           </p>
         </div>
 
@@ -358,7 +474,7 @@ export default function TeamChatPage() {
         </div>
 
         {/* Main Chat + Call Stage */}
-        <div className="lg:col-span-9 card-surface flex flex-col overflow-hidden h-[calc(100vh-230px)] min-h-[540px]">
+        <div className="lg:col-span-9 card-surface flex flex-col overflow-hidden h-[calc(100vh-230px)] min-h-[560px] relative">
           {/* Header */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[#E5E6F3] dark:border-[#2D3158]">
             <div className="flex items-center gap-2.5">
@@ -507,7 +623,7 @@ export default function TeamChatPage() {
                   }`}
                 >
                   {audioEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-                  {audioEnabled ? 'Mute' : 'Unmuted Off'}
+                  {audioEnabled ? 'Mute' : 'Unmute'}
                 </button>
                 <button
                   type="button"
@@ -541,7 +657,7 @@ export default function TeamChatPage() {
           )}
 
           {/* Message Feed */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-3">
+          <div className="flex-1 overflow-y-auto p-5 space-y-3" onClick={() => pickerOpen && setPickerOpen(null)}>
             {loadingMsgs ? (
               <p className="text-xs text-slate-400 text-center py-8">Loading messages...</p>
             ) : messages.length === 0 ? (
@@ -551,7 +667,7 @@ export default function TeamChatPage() {
                   No messages here yet
                 </p>
                 <p className="text-xs text-slate-400">
-                  Send a message below or start an audio/video call with your team!
+                  Send a message, emoji, GIF, or start an audio/video call with your team!
                 </p>
               </div>
             ) : (
@@ -568,9 +684,36 @@ export default function TeamChatPage() {
                 }
 
                 const isMine = m.sender_id === user?.id;
+                const seenBy = isMine ? getSeenReadersForMessage(m) : [];
+                const isSeen = seenBy.length > 0;
+                const isHighlighted = highlightedId === m.id;
+
                 return (
-                  <div key={m.id} className={`flex items-end gap-2.5 ${isMine ? 'justify-end' : 'justify-start'}`}>
+                  <div
+                    key={m.id}
+                    ref={(el) => {
+                      if (el) msgRefs.current[m.id] = el;
+                    }}
+                    className={`group flex items-end gap-2 ${isMine ? 'justify-end' : 'justify-start'} ${
+                      isHighlighted ? 'ring-2 ring-[#8B7CF6] rounded-2xl p-1 bg-[#F2F1FE]/50 dark:bg-[#25284A]/50 transition-all' : ''
+                    }`}
+                  >
                     {!isMine && <Avatar name={m.sender_name} src={m.sender_avatar} size="xs" />}
+
+                    {isMine && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTarget(m);
+                          inputRef.current?.focus();
+                        }}
+                        className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-slate-400 hover:bg-[#EFEFFC] dark:hover:bg-[#25284A] hover:text-[#6257E8] transition-all"
+                        title="Reply to this message"
+                      >
+                        <Reply className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+
                     <div
                       className={`max-w-[75%] rounded-2xl px-4 py-2.5 text-sm ${
                         isMine
@@ -583,25 +726,159 @@ export default function TeamChatPage() {
                           {m.sender_name}
                         </p>
                       )}
-                      <p className="whitespace-pre-wrap break-words">{m.content}</p>
-                      <p className={`text-[10px] mt-1 ${isMine ? 'text-indigo-100 text-right' : 'text-slate-400'}`}>
-                        {formatDateTime(m.created_at)}
-                      </p>
+
+                      {/* Quoted Reply Preview */}
+                      {m.reply_to && (
+                        <button
+                          type="button"
+                          onClick={() => scrollToMessage(m.reply_to.id)}
+                          className={`w-full text-left mb-2 rounded-xl border-l-2 px-2.5 py-1.5 text-xs block ${
+                            isMine
+                              ? 'border-white/70 bg-white/15 text-indigo-50 hover:bg-white/20'
+                              : 'border-[#6257E8] bg-[#EFEFFC]/70 dark:bg-[#25284A] text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <p className="font-bold text-[10px] opacity-90">{m.reply_to.sender_name}</p>
+                          <p className="truncate text-[11px]">
+                            {m.reply_to.message_type === 'gif' ? `GIF: ${m.reply_to.content}` : m.reply_to.content}
+                          </p>
+                        </button>
+                      )}
+
+                      {m.message_type === 'gif' && m.gif_url ? (
+                        <div className="space-y-1">
+                          <img
+                            src={m.gif_url}
+                            alt={m.content || 'GIF'}
+                            className="max-h-44 rounded-xl object-contain bg-black/5 dark:bg-white/5 p-1"
+                          />
+                        </div>
+                      ) : (
+                        <p className="whitespace-pre-wrap break-words">{m.content}</p>
+                      )}
+
+                      <div
+                        className={`flex items-center gap-1.5 mt-1 text-[10px] ${
+                          isMine ? 'justify-end text-indigo-100' : 'text-slate-400'
+                        }`}
+                      >
+                        <span>{formatDateTime(m.created_at)}</span>
+                        {isMine && (
+                          <span
+                            title={
+                              isSeen
+                                ? `Seen by ${seenBy.map((r) => r.user_name).join(', ')}`
+                                : 'Sent (not seen yet)'
+                            }
+                            className="inline-flex items-center"
+                          >
+                            {isSeen ? (
+                              <CheckCheck className="h-3.5 w-3.5 text-sky-300" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5 opacity-80" />
+                            )}
+                          </span>
+                        )}
+                      </div>
                     </div>
+
+                    {!isMine && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTarget(m);
+                          inputRef.current?.focus();
+                        }}
+                        className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-slate-400 hover:bg-[#EFEFFC] dark:hover:bg-[#25284A] hover:text-[#6257E8] transition-all"
+                        title="Reply to this message"
+                      >
+                        <Reply className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })
             )}
 
-            {typingUser && (
-              <p className="text-xs italic text-slate-400">{typingUser} is typing...</p>
+            {/* Seen-by summary under the latest sent message */}
+            {lastMyMessage && (
+              <div className="flex justify-end pr-1">
+                <span className="text-[11px] text-slate-400">
+                  {lastMySeenBy.length > 0
+                    ? `Seen by ${lastMySeenBy.map((r) => r.user_name).join(', ')}`
+                    : 'Sent · Not seen yet'}
+                </span>
+              </div>
             )}
+
+            {typingUser && <p className="text-xs italic text-slate-400">{typingUser} is typing...</p>}
             <div ref={bottomRef} />
           </div>
 
+          {/* Emoji / GIF Popovers anchored above composer */}
+          {pickerOpen && (
+            <div className="absolute bottom-16 left-4 z-30">
+              {pickerOpen === 'emoji' ? (
+                <EmojiPickerPopover onSelect={handleInsertEmoji} />
+              ) : (
+                <GifPickerPopover onSelectGif={handleSendGif} />
+              )}
+            </div>
+          )}
+
+          {/* Reply Preview Bar */}
+          {replyTarget && (
+            <div className="px-4 py-2 border-t border-[#E5E6F3] dark:border-[#2D3158] bg-[#F7F7FC] dark:bg-[#15162B] flex items-center justify-between gap-3">
+              <div className="min-w-0 border-l-2 border-[#6257E8] pl-2.5">
+                <p className="text-[11px] font-bold text-[#6257E8] dark:text-[#A78BFA]">
+                  Replying to {replyTarget.sender_name}
+                </p>
+                <p className="text-xs text-slate-500 truncate">
+                  {replyTarget.message_type === 'gif' ? `GIF: ${replyTarget.content}` : replyTarget.content}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplyTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 dark:hover:bg-[#25284A]"
+                aria-label="Cancel reply"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
           {/* Composer */}
-          <form onSubmit={handleSend} className="p-3.5 border-t border-[#E5E6F3] dark:border-[#2D3158] flex gap-2">
+          <form onSubmit={handleSend} className="p-3.5 border-t border-[#E5E6F3] dark:border-[#2D3158] flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPickerOpen((cur) => (cur === 'emoji' ? null : 'emoji'))}
+              className={`rounded-xl p-2.5 transition-colors ${
+                pickerOpen === 'emoji'
+                  ? 'bg-[#EFEFFC] dark:bg-[#25284A] text-[#6257E8]'
+                  : 'text-slate-500 hover:bg-[#EFEFFC] dark:hover:bg-[#25284A]'
+              }`}
+              title="Add Emoji"
+            >
+              <Smile className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPickerOpen((cur) => (cur === 'gif' ? null : 'gif'))}
+              className={`rounded-xl px-2.5 py-2 text-xs font-extrabold inline-flex items-center gap-1 transition-colors ${
+                pickerOpen === 'gif'
+                  ? 'bg-[#EFEFFC] dark:bg-[#25284A] text-[#6257E8]'
+                  : 'text-slate-500 hover:bg-[#EFEFFC] dark:hover:bg-[#25284A]'
+              }`}
+              title="Send a GIF"
+            >
+              <ImageIcon className="h-4 w-4" />
+              GIF
+            </button>
+
             <input
+              ref={inputRef}
               type="text"
               value={text}
               onChange={(e) => handleInputChange(e.target.value)}

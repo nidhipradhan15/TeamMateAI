@@ -32,9 +32,19 @@ class ActivityLogOut(BaseModel):
 
 
 class TeamMessageCreate(BaseModel):
-    content: str = Field(..., min_length=1, max_length=4000)
+    content: str = Field("", max_length=4000)
     recipient_id: Optional[str] = None
-    message_type: str = Field("text", pattern="^(text|call_event)$")
+    reply_to_id: Optional[str] = None
+    message_type: str = Field("text", pattern="^(text|gif|call_event)$")
+    gif_url: Optional[str] = Field(None, max_length=600)
+
+
+class ReplyPreviewOut(BaseModel):
+    id: str
+    sender_name: str
+    message_type: str
+    content: str
+    gif_url: Optional[str] = None
 
 
 class TeamMessageOut(BaseModel):
@@ -46,6 +56,20 @@ class TeamMessageOut(BaseModel):
     sender_name: str
     sender_avatar: Optional[str] = None
     recipient_id: Optional[str] = None
+    reply_to_id: Optional[str] = None
+    reply_to: Optional[ReplyPreviewOut] = None
     message_type: str
     content: str
+    gif_url: Optional[str] = None
     created_at: datetime
+
+
+class MarkReadRequest(BaseModel):
+    dm_user_id: Optional[str] = None
+
+
+class ReadReceiptOut(BaseModel):
+    user_id: str
+    user_name: str
+    avatar_url: Optional[str] = None
+    last_read_at: datetime

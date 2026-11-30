@@ -68,6 +68,7 @@ export function TeamCallProvider({ children }) {
   const dismissedInviteRef = useRef(new Set());
   const messageListenersRef = useRef(new Set());
   const typingListenersRef = useRef(new Set());
+  const receiptListenersRef = useRef(new Set());
   const userRef = useRef(user);
 
   useEffect(() => {
@@ -194,6 +195,8 @@ export function TeamCallProvider({ children }) {
         messageListenersRef.current.forEach((cb) => cb(data.message));
       } else if (data.type === 'typing') {
         typingListenersRef.current.forEach((cb) => cb(teamId, data));
+      } else if (data.type === 'read_receipt') {
+        receiptListenersRef.current.forEach((cb) => cb(teamId, data));
       } else if (data.type === 'call_invite') {
         if (!activeCallRef.current && data.from_user?.user_id !== userRef.current?.id) {
           setIncomingCall({
@@ -650,6 +653,11 @@ export function TeamCallProvider({ children }) {
     return () => typingListenersRef.current.delete(cb);
   }, []);
 
+  const subscribeReceipts = useCallback((cb) => {
+    receiptListenersRef.current.add(cb);
+    return () => receiptListenersRef.current.delete(cb);
+  }, []);
+
   const formatDuration = (sec) => {
     const m = String(Math.floor(sec / 60)).padStart(2, '0');
     const s = String(sec % 60).padStart(2, '0');
@@ -680,6 +688,7 @@ export function TeamCallProvider({ children }) {
         toggleScreenShare,
         subscribeMessages,
         subscribeTyping,
+        subscribeReceipts,
       }}
     >
       {children}

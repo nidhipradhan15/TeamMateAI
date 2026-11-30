@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.session import Base
@@ -89,9 +89,25 @@ class TeamMessage(Base):
     team_id: Mapped[str] = mapped_column(String(36), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True)
     sender_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     recipient_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    reply_to_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("team_messages.id", ondelete="SET NULL"), nullable=True, index=True)
     message_type: Mapped[str] = mapped_column(String(30), default="text", nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    gif_url: Mapped[Optional[str]] = mapped_column(String(600), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
 
     sender = relationship("User", foreign_keys=[sender_id])
     recipient = relationship("User", foreign_keys=[recipient_id])
+    reply_to = relationship("TeamMessage", remote_side=[id], foreign_keys=[reply_to_id])
+
+
+class TeamChatReadReceipt(Base):
+    __tablename__ = "team_chat_read_receipts"
+    __table_args__ = (UniqueConstraint("team_id", "user_id", "chat_scope", name="uq_team_chat_read_receipt"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    team_id: Mapped[str] = mapped_column(String(36), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    chat_scope: Mapped[str] = mapped_column(String(80), nullable=False, index=True)  # "channel" or "dm:<partner_user_id>"
+    last_read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    user = relationship("User")
