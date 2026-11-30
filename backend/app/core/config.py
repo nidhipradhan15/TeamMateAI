@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     RESEND_API_KEY: str = ""
     RESEND_FROM_EMAIL: str = "TeamMate AI <onboarding@resend.dev>"
 
+    # Optional WebRTC TURN relay for strict symmetric NAT / college WiFi networks
+    TURN_URLS: str = ""
+    TURN_USERNAME: str = ""
+    TURN_CREDENTIAL: str = ""
+
     AI_RATE_LIMIT: str = "30/minute"
 
     model_config = SettingsConfigDict(
@@ -41,7 +46,11 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> List[str]:
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        return [origin.strip().rstrip("/") for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def turn_url_list(self) -> List[str]:
+        return [u.strip() for u in self.TURN_URLS.split(",") if u.strip()]
 
     @property
     def smtp_configured(self) -> bool:

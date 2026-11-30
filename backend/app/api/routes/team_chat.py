@@ -7,6 +7,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user, get_team_membership
+from app.core.config import get_settings
 from app.core.security import decode_access_token
 from app.database.session import get_db
 from app.models.collaboration import TeamChatReadReceipt, TeamMessage
@@ -423,6 +424,24 @@ async def send_call_invite_notification(
         await manager.broadcast_to_team(team_id, invite_event, exclude_user_id=current_user.id)
 
     return {"notified_count": len(target_ids)}
+
+
+@router.get("/team-chat/ice-servers")
+def get_ice_servers(current_user: User = Depends(get_current_user)):
+    """Return WebRTC STUN + optional TURN relay configuration for cross-WiFi calls."""
+    settings = get_settings()
+    servers: List[Dict[str, Any]] = [
+        {"urls": ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"]},
+    ]
+    if settings.turn_url_list:
+        turn_entry: Dict[str, Any] = {"urls": settings.turn_url_list}
+        if settings.TURN_USERNAME:
+            turn_entry["username"] = settings.TURN_USERNAME
+        if settings.TURN_CREDENTIAL:
+            turn_entry["credential"] = settings.TURN_CREDENTIAL
+        servers.append(turn_entry)
+    return {"iceServers": servers, "turn_configured": bool(settings.turn_url_list)}
 
 
 @router.get("/team-chat/{team_id}/online")

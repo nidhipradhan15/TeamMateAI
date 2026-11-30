@@ -5,13 +5,17 @@ import {
   CheckCheck,
   Hash,
   Image as ImageIcon,
+  Maximize2,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   MonitorUp,
   Phone,
   PhoneCall,
   PhoneOff,
+  Pin,
+  PinOff,
   Reply,
   Send,
   Smile,
@@ -29,7 +33,29 @@ import EmptyState from '../components/common/EmptyState';
 import { EmojiPickerPopover, GifPickerPopover } from '../components/chat/EmojiGifPickers';
 import { formatDateTime } from '../utils/format';
 
-function VideoTile({ stream, name, avatarUrl, muted = false, audioOn = true, videoOn = true, isSelf = false }) {
+function getAdaptiveGridClass(count, isFullscreen) {
+  if (count <= 1) {
+    return isFullscreen ? 'grid-cols-1 max-w-4xl mx-auto w-full h-full' : 'grid-cols-1 max-w-2xl mx-auto w-full';
+  }
+  if (count === 2) return 'grid-cols-1 sm:grid-cols-2';
+  if (count <= 4) return 'grid-cols-1 sm:grid-cols-2';
+  if (count <= 6) return 'grid-cols-2 md:grid-cols-3';
+  return 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4';
+}
+
+function VideoTile({
+  stream,
+  name,
+  avatarUrl,
+  muted = false,
+  audioOn = true,
+  videoOn = true,
+  isSelf = false,
+  connectionState = 'connected',
+  isPinned = false,
+  onTogglePin,
+  compact = false,
+}) {
   const videoRef = useRef(null);
   const hasVideoTracks = Boolean(stream && stream.getVideoTracks().some((t) => t.enabled));
   const showVideo = Boolean(stream && hasVideoTracks && videoOn);
@@ -44,7 +70,11 @@ function VideoTile({ stream, name, avatarUrl, muted = false, audioOn = true, vid
   }, [stream, showVideo]);
 
   return (
-    <div className="relative flex flex-col items-center justify-center rounded-2xl border border-[#2D3158] bg-[#15162B] overflow-hidden min-h-[190px] aspect-video">
+    <div
+      className={`group relative flex flex-col items-center justify-center rounded-2xl border bg-[#15162B] overflow-hidden w-full h-full ${
+        isPinned ? 'border-[#8B7CF6] ring-2 ring-[#6257E8]/50' : 'border-[#2D3158]'
+      } ${compact ? 'min-h-[120px] aspect-video' : 'min-h-[190px] aspect-video'}`}
+    >
       <video
         ref={videoRef}
         autoPlay
@@ -54,17 +84,36 @@ function VideoTile({ stream, name, avatarUrl, muted = false, audioOn = true, vid
       />
 
       {!showVideo && (
-        <div className="flex flex-col items-center gap-2 p-4">
-          <Avatar name={name} src={avatarUrl} size="xl" />
+        <div className="flex flex-col items-center gap-2 p-3">
+          <Avatar name={name} src={avatarUrl} size={compact ? 'md' : 'xl'} />
           <span className="text-xs font-semibold text-white">{name}</span>
         </div>
       )}
 
-      <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between">
-        <span className="rounded-lg bg-black/55 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-sm">
+      {!isSelf && connectionState && connectionState !== 'connected' && (
+        <span className="absolute top-2.5 left-2.5 rounded-full bg-amber-500/80 px-2 py-0.5 text-[10px] font-semibold text-white">
+          {connectionState === 'failed' ? 'Firewall blocked' : 'Connecting...'}
+        </span>
+      )}
+
+      {onTogglePin && (
+        <button
+          type="button"
+          onClick={onTogglePin}
+          className={`absolute top-2.5 right-2.5 rounded-lg p-1.5 text-white backdrop-blur-sm transition-opacity ${
+            isPinned ? 'bg-[#6257E8] opacity-100' : 'bg-black/55 opacity-0 group-hover:opacity-100 hover:bg-black/75'
+          }`}
+          title={isPinned ? 'Unpin participant' : 'Spotlight / Pin participant'}
+        >
+          {isPinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+        </button>
+      )}
+
+      <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+        <span className="truncate rounded-lg bg-black/55 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-sm">
           {isSelf ? `${name} (You)` : name}
         </span>
-        <span className="rounded-lg bg-black/55 p-1.5 text-white backdrop-blur-sm">
+        <span className="rounded-lg bg-black/55 p-1.5 text-white backdrop-blur-sm shrink-0">
           {audioOn ? <Mic className="h-3.5 w-3.5 text-[#22C55E]" /> : <MicOff className="h-3.5 w-3.5 text-[#EF4444]" />}
         </span>
       </div>
@@ -86,6 +135,7 @@ export default function TeamChatPage() {
     activeCall,
     localStream,
     remoteStreams,
+    peerStates,
     audioEnabled,
     videoEnabled,
     screenSharing,
@@ -114,11 +164,58 @@ export default function TeamChatPage() {
   const [replyTarget, setReplyTarget] = useState(null);
   const [pickerOpen, setPickerOpen] = useState(null); // null | 'emoji' | 'gif'
   const [highlightedId, setHighlightedId] = useState(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pinnedTileId, setPinnedTileId] = useState(null);
 
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
+  const callStageRef = useRef(null);
   const msgRefs = useRef({});
   const typingTimerRef = useRef(null);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!fsEl) setIsFullscreen(false);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && isFullscreen) {
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreen]);
+
+  const toggleCallFullscreen = async () => {
+    if (isFullscreen) {
+      try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else if (document.webkitFullscreenElement) document.webkitExitFullscreen();
+      } catch {
+        // fallback handled via state
+      }
+      setIsFullscreen(false);
+      return;
+    }
+
+    setIsFullscreen(true);
+    const el = callStageRef.current;
+    if (el) {
+      try {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      } catch {
+        // Theater fixed overlay remains active seamlessly on iOS/restricted browsers
+      }
+    }
+  };
 
   useEffect(() => {
     if (!selectedTeamId && teams.length > 0) {
@@ -575,86 +672,164 @@ export default function TeamChatPage() {
           </div>
 
           {/* Active Call Stage */}
-          {inThisTeamCall && (
-            <div className="bg-[#15162B] p-4 border-b border-[#2D3158] space-y-3">
-              <div className="flex items-center justify-between text-xs text-white">
-                <div className="flex items-center gap-2">
-                  <span className="h-2.5 w-2.5 rounded-full bg-[#22C55E] animate-pulse" />
-                  <span className="font-bold">Live Team Call</span>
-                  <span className="font-mono text-slate-300">{formatDuration(callSeconds)}</span>
+          {inThisTeamCall && (() => {
+            const allTiles = [
+              {
+                id: 'self',
+                stream: localStream,
+                name: user?.full_name || 'You',
+                avatarUrl: user?.avatar_url,
+                muted: true,
+                audioOn: audioEnabled,
+                videoOn: videoEnabled || screenSharing,
+                isSelf: true,
+                connectionState: 'connected',
+              },
+              ...Object.entries(remoteStreams).map(([peerId, stream]) => {
+                const member = members.find((m) => m.user_id === peerId);
+                const participant = callParticipants.find((p) => p.user_id === peerId);
+                return {
+                  id: peerId,
+                  stream,
+                  name: member?.user?.full_name || participant?.full_name || 'Teammate',
+                  avatarUrl: member?.user?.avatar_url || participant?.avatar_url,
+                  muted: false,
+                  audioOn: participant?.audio ?? true,
+                  videoOn: participant?.video ?? true,
+                  isSelf: false,
+                  connectionState: peerStates[peerId] || 'connecting',
+                };
+              }),
+            ];
+
+            const pinnedTile = allTiles.find((t) => t.id === pinnedTileId) || null;
+            const unpinnedTiles = pinnedTile ? allTiles.filter((t) => t.id !== pinnedTile.id) : allTiles;
+
+            return (
+              <div
+                ref={callStageRef}
+                className={
+                  isFullscreen
+                    ? 'fixed inset-0 z-50 bg-[#0E1020] p-4 sm:p-6 flex flex-col justify-between gap-4'
+                    : 'bg-[#15162B] p-4 border-b border-[#2D3158] space-y-3'
+                }
+              >
+                <div className="flex items-center justify-between text-xs text-white shrink-0">
+                  <div className="flex items-center gap-2">
+                    <span className="h-2.5 w-2.5 rounded-full bg-[#22C55E] animate-pulse" />
+                    <span className="font-bold">Live Team Call</span>
+                    <span className="font-mono text-slate-300">{formatDuration(callSeconds)}</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-400">
+                      {allTiles.length} {allTiles.length === 1 ? 'participant' : 'participants'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={toggleCallFullscreen}
+                      className="rounded-lg bg-white/10 hover:bg-white/20 px-2.5 py-1.5 text-[11px] font-semibold inline-flex items-center gap-1.5 text-white"
+                      title={isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
+                    >
+                      {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      {isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
+                    </button>
+                  </div>
                 </div>
-                <span className="text-[11px] text-slate-400">
-                  {Object.keys(remoteStreams).length + 1} connected
-                </span>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[290px] overflow-y-auto">
-                <VideoTile
-                  stream={localStream}
-                  name={user?.full_name}
-                  avatarUrl={user?.avatar_url}
-                  muted
-                  audioOn={audioEnabled}
-                  videoOn={videoEnabled || screenSharing}
-                  isSelf
-                />
-                {Object.entries(remoteStreams).map(([peerId, stream]) => {
-                  const member = members.find((m) => m.user_id === peerId);
-                  const participant = callParticipants.find((p) => p.user_id === peerId);
-                  return (
-                    <VideoTile
-                      key={peerId}
-                      stream={stream}
-                      name={member?.user?.full_name || participant?.full_name || 'Teammate'}
-                      avatarUrl={member?.user?.avatar_url || participant?.avatar_url}
-                      audioOn={participant?.audio ?? true}
-                      videoOn={participant?.video ?? true}
-                    />
-                  );
-                })}
-              </div>
+                {pinnedTile ? (
+                  <div className={`flex flex-col lg:flex-row gap-3 ${isFullscreen ? 'flex-1 min-h-0' : 'max-h-[360px]'}`}>
+                    <div className="flex-1 min-h-0">
+                      <VideoTile
+                        {...pinnedTile}
+                        isPinned
+                        onTogglePin={() => setPinnedTileId(null)}
+                      />
+                    </div>
+                    {unpinnedTiles.length > 0 && (
+                      <div className="grid grid-cols-2 lg:grid-cols-1 gap-2.5 lg:w-64 overflow-y-auto shrink-0">
+                        {unpinnedTiles.map((tile) => (
+                          <VideoTile
+                            key={tile.id}
+                            {...tile}
+                            compact
+                            onTogglePin={() => setPinnedTileId(tile.id)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    className={`grid gap-3 overflow-y-auto auto-rows-fr ${getAdaptiveGridClass(
+                      allTiles.length,
+                      isFullscreen
+                    )} ${isFullscreen ? 'flex-1 min-h-0 items-center' : 'max-h-[340px]'}`}
+                  >
+                    {allTiles.map((tile) => (
+                      <VideoTile
+                        key={tile.id}
+                        {...tile}
+                        compact={allTiles.length >= 5 && !isFullscreen}
+                        onTogglePin={allTiles.length > 1 ? () => setPinnedTileId(tile.id) : undefined}
+                      />
+                    ))}
+                  </div>
+                )}
 
-              <div className="flex items-center justify-center gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
-                    audioEnabled ? 'bg-white/15 text-white hover:bg-white/25' : 'bg-[#EF4444] text-white'
-                  }`}
-                >
-                  {audioEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
-                  {audioEnabled ? 'Mute' : 'Unmute'}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleCamera}
-                  className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
-                    videoEnabled ? 'bg-white/15 text-white hover:bg-white/25' : 'bg-white/10 text-slate-300'
-                  }`}
-                >
-                  {videoEnabled ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
-                  {videoEnabled ? 'Camera On' : 'Camera Off'}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleScreenShare}
-                  className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
-                    screenSharing ? 'bg-[#6257E8] text-white' : 'bg-white/15 text-white hover:bg-white/25'
-                  }`}
-                >
-                  <MonitorUp className="h-4 w-4" />
-                  {screenSharing ? 'Stop Share' : 'Share Screen'}
-                </button>
-                <button
-                  type="button"
-                  onClick={leaveCall}
-                  className="rounded-xl bg-[#EF4444] hover:bg-red-600 px-4 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5"
-                >
-                  <PhoneOff className="h-4 w-4" /> End Call
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
+                      audioEnabled ? 'bg-white/15 text-white hover:bg-white/25' : 'bg-[#EF4444] text-white'
+                    }`}
+                  >
+                    {audioEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
+                    {audioEnabled ? 'Mute' : 'Unmute'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleCamera}
+                    className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
+                      videoEnabled ? 'bg-white/15 text-white hover:bg-white/25' : 'bg-white/10 text-slate-300'
+                    }`}
+                  >
+                    {videoEnabled ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
+                    {videoEnabled ? 'Camera On' : 'Camera Off'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleScreenShare}
+                    className={`rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 ${
+                      screenSharing ? 'bg-[#6257E8] text-white' : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <MonitorUp className="h-4 w-4" />
+                    {screenSharing ? 'Stop Share' : 'Share Screen'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleCallFullscreen}
+                    className="rounded-xl bg-white/15 hover:bg-white/25 px-3.5 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                  >
+                    {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+                    {isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isFullscreen) setIsFullscreen(false);
+                      setPinnedTileId(null);
+                      leaveCall();
+                    }}
+                    className="rounded-xl bg-[#EF4444] hover:bg-red-600 px-4 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                  >
+                    <PhoneOff className="h-4 w-4" /> End Call
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Message Feed */}
           <div className="flex-1 overflow-y-auto p-5 space-y-3" onClick={() => pickerOpen && setPickerOpen(null)}>

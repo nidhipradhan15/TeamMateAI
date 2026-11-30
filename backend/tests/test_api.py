@@ -476,3 +476,18 @@ def test_team_chat_messages_and_permissions(client):
         pong = ws_leader.receive_json()
         assert pong["type"] == "pong"
 
+    # ICE servers endpoint & CORS cross-origin preflight
+    ice_resp = client.get("/api/team-chat/ice-servers", headers=leader_hdr)
+    assert ice_resp.status_code == 200
+    assert len(ice_resp.json()["iceServers"]) >= 2
+
+    cors_resp = client.options(
+        "/api/auth/login",
+        headers={
+            "Origin": "https://team-mate-preview.vercel.app",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert cors_resp.status_code == 200
+    assert cors_resp.headers.get("access-control-allow-origin") == "https://team-mate-preview.vercel.app"
+

@@ -8,10 +8,12 @@ import Avatar from '../components/common/Avatar';
 
 const TeamCallContext = createContext(null);
 
-const ICE_CONFIG = {
+const DEFAULT_ICE_CONFIG = {
   iceServers: [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+    { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] },
   ],
+  iceCandidatePoolSize: 10,
 };
 
 function buildTeamWsUrl(teamId, token) {
@@ -53,11 +55,13 @@ export function TeamCallProvider({ children }) {
   const [activeCall, setActiveCall] = useState(null);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStreams, setRemoteStreams] = useState({});
+  const [peerStates, setPeerStates] = useState({});
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
 
+  const iceConfigRef = useRef(DEFAULT_ICE_CONFIG);
   const socketsRef = useRef({});
   const reconnectTimersRef = useRef({});
   const peerConnsRef = useRef({});
@@ -118,6 +122,12 @@ export function TeamCallProvider({ children }) {
       delete copy[peerId];
       return copy;
     });
+    setPeerStates((prev) => {
+      if (!prev[peerId]) return prev;
+      const copy = { ...prev };
+      delete copy[peerId];
+      return copy;
+    });
   }, []);
 
   const cleanupCall = useCallback(
@@ -149,8 +159,9 @@ export function TeamCallProvider({ children }) {
     (teamId, peerId) => {
       if (peerConnsRef.current[peerId]) return peerConnsRef.current[peerId];
 
-      const pc = new RTCPeerConnection(ICE_CONFIG);
+      const pc = new RTCPeerConnection(iceConfigRef.current);
       peerConnsRef.current[peerId] = pc;
+      setPeerStates((prev) => ({ ...prev, [peerId]: 'connecting' }));
 
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((track) => {
@@ -175,15 +186,43 @@ export function TeamCallProvider({ children }) {
         }
       };
 
+      pc.oniceconnectionstatechange = async () => {
+        const state = pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          setPeerStates((prev) => ({ ...prev, [peerId]: 'connected' }));
+        } else if (state === 'disconnected') {
+          setPeerStates((prev) => ({ ...prev, [peerId]: 'reconnecting' }));
+          try {
+            if (typeof pc.restartIce === 'function') {
+              pc.restartIce();
+              const offer = await pc.createOffer({ iceRestart: true });
+              await pc.setLocalDescription(offer);
+              sendWs(teamId, {
+                type: 'webrtc_offer',
+                target_user_id: peerId,
+                sdp: pc.localDescription,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        } else if (state === 'failed') {
+          setPeerStates((prev) => ({ ...prev, [peerId]: 'failed' }));
+          toast('Peer media blocked by Wi-Fi firewall/NAT. Configure TURN relay or try another network.', 'error');
+        }
+      };
+
       pc.onconnectionstatechange = () => {
-        if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) {
+        if (pc.connectionState === 'connected') {
+          setPeerStates((prev) => ({ ...prev, [peerId]: 'connected' }));
+        } else if (pc.connectionState === 'closed') {
           closePeerConnection(peerId);
         }
       };
 
       return pc;
     },
-    [closePeerConnection, sendWs]
+    [closePeerConnection, sendWs, toast]
   );
 
   const handleSignalEvent = useCallback(
@@ -459,6 +498,15 @@ export function TeamCallProvider({ children }) {
       cleanupCall(true);
     }
 
+    try {
+      const { data } = await api.get('/team-chat/ice-servers');
+      if (data?.iceServers?.length) {
+        iceConfigRef.current = { iceServers: data.iceServers, iceCandidatePoolSize: 10 };
+      }
+    } catch {
+      iceConfigRef.current = DEFAULT_ICE_CONFIG;
+    }
+
     const { stream, hasAudio, hasVideo } = await acquireMedia(mode);
     localStreamRef.current = stream;
     setLocalStream(stream);
@@ -674,6 +722,7 @@ export function TeamCallProvider({ children }) {
         activeCall,
         localStream,
         remoteStreams,
+        peerStates,
         audioEnabled,
         videoEnabled,
         screenSharing,

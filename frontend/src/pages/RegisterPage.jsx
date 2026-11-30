@@ -1,14 +1,34 @@
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useNavigate } from 'react-router-dom';
-import { Sparkles, UserPlus } from 'lucide-react';
+import { Sparkles, UserPlus, Wifi } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { extractErrorMessage } from '../services/api';
+import { extractErrorMessage, wakeServer } from '../services/api';
 
 export default function RegisterPage() {
   const { register: registerAccount } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
+  const [serverStatus, setServerStatus] = useState('checking');
+
+  useEffect(() => {
+    let active = true;
+    const slowTimer = setTimeout(() => {
+      if (active) setServerStatus((s) => (s === 'checking' ? 'slow' : s));
+    }, 2500);
+
+    wakeServer().then((ok) => {
+      if (!active) return;
+      clearTimeout(slowTimer);
+      setServerStatus(ok ? 'ready' : 'slow');
+    });
+
+    return () => {
+      active = false;
+      clearTimeout(slowTimer);
+    };
+  }, []);
 
   const {
     register,
@@ -22,8 +42,8 @@ export default function RegisterPage() {
   const onSubmit = async (values) => {
     try {
       await registerAccount({
-        full_name: values.full_name,
-        email: values.email,
+        full_name: values.full_name.trim(),
+        email: values.email.trim(),
         password: values.password,
         confirm_password: values.confirm_password,
       });
@@ -50,12 +70,20 @@ export default function RegisterPage() {
         </div>
 
         <form onSubmit={handleSubmit(onSubmit)} className="card-surface p-7 space-y-4">
+          {serverStatus === 'slow' && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+              <Wifi className="h-4 w-4 shrink-0 animate-pulse" />
+              <span>Waking up cloud server (free tier takes ~30–45s on first visit)...</span>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
               Full Name
             </label>
             <input
               type="text"
+              autoComplete="name"
               placeholder="Aarav Sharma"
               className="input-field"
               {...register('full_name', {
@@ -72,10 +100,15 @@ export default function RegisterPage() {
             </label>
             <input
               type="email"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="email"
               placeholder="aarav@university.edu"
               className="input-field"
               {...register('email', {
                 required: 'Email is required',
+                setValueAs: (v) => (typeof v === 'string' ? v.trim() : v),
                 pattern: { value: /^\S+@\S+\.\S+$/, message: 'Enter a valid email address' },
               })}
             />
@@ -88,6 +121,7 @@ export default function RegisterPage() {
             </label>
             <input
               type="password"
+              autoComplete="new-password"
               placeholder="Minimum 8 characters"
               className="input-field"
               {...register('password', {
@@ -104,6 +138,7 @@ export default function RegisterPage() {
             </label>
             <input
               type="password"
+              autoComplete="new-password"
               placeholder="Re-enter password"
               className="input-field"
               {...register('confirm_password', {
