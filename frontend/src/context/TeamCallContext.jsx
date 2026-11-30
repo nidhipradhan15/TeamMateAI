@@ -375,10 +375,12 @@ export function TeamCallProvider({ children }) {
     refreshTeamsAndSockets();
     const teamTimer = setInterval(refreshTeamsAndSockets, 30000);
 
-    // Fallback poll for call invites / presence if WebSocket was waking up
+    // Fallback poll for call invites / presence only when WebSocket is not yet connected
     const invitePoll = setInterval(async () => {
       const list = teamsRef.current;
       for (const team of list) {
+        const ws = socketsRef.current[team.id];
+        if (ws && ws.readyState === WebSocket.OPEN) continue;
         try {
           const { data } = await api.get(`/team-chat/${team.id}/online`);
           setOnlineByTeam((prev) => ({ ...prev, [team.id]: data.online_users || [] }));
@@ -394,7 +396,7 @@ export function TeamCallProvider({ children }) {
           // ignore
         }
       }
-    }, 5000);
+    }, 6000);
 
     return () => {
       clearInterval(teamTimer);
