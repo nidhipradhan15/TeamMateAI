@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
+import { TeamCallProvider } from './context/TeamCallContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './context/ToastContext';
 import ProtectedRoute from './components/ProtectedRoute';
@@ -13,6 +14,7 @@ import ProjectDetailPage from './pages/ProjectDetailPage';
 import TasksPage from './pages/TasksPage';
 import AssistantPage from './pages/AssistantPage';
 import TeamsPage from './pages/TeamsPage';
+import TeamChatPage from './pages/TeamChatPage';
 import JoinTeamPage from './pages/JoinTeamPage';
 import CalendarPage from './pages/CalendarPage';
 import ReportsPage from './pages/ReportsPage';
@@ -31,13 +33,20 @@ export default function App() {
               <Route path="/forgot-password" element={<ForgotPasswordPage />} />
 
               <Route element={<ProtectedRoute />}>
-                <Route element={<AppLayout />}>
+                <Route
+                  element={
+                    <TeamCallProvider>
+                      <AppLayout />
+                    </TeamCallProvider>
+                  }
+                >
                   <Route path="/" element={<DashboardPage />} />
                   <Route path="/projects" element={<ProjectsPage />} />
                   <Route path="/projects/:projectId" element={<ProjectDetailPage />} />
                   <Route path="/tasks" element={<TasksPage />} />
                   <Route path="/assistant" element={<AssistantPage />} />
                   <Route path="/teams" element={<TeamsPage />} />
+                  <Route path="/chat" element={<TeamChatPage />} />
                   <Route path="/join-team" element={<JoinTeamPage />} />
                   <Route path="/calendar" element={<CalendarPage />} />
                   <Route path="/reports" element={<ReportsPage />} />

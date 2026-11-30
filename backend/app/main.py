@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from app.api.routes import ai, auth, notifications, projects, reports, tasks, teams
+from app.api.routes import ai, auth, notifications, projects, reports, tasks, team_chat, teams
 from app.core.config import get_settings
 from app.middleware.rate_limit import limiter
 
@@ -47,3 +47,4 @@ app.include_router(tasks.router, prefix=settings.API_PREFIX)
 app.include_router(ai.router, prefix=settings.API_PREFIX)
 app.include_router(reports.router, prefix=settings.API_PREFIX)
 app.include_router(notifications.router, prefix=settings.API_PREFIX)
+app.include_router(team_chat.router, prefix=settings.API_PREFIX)

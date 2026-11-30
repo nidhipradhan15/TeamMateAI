@@ -15,6 +15,7 @@ from app.models import (  # noqa: F401
     Notification,
     ActivityLog,
     MeetingNote,
+    TeamMessage,
 )
 
 __all__ = ["Base"]

@@ -8,6 +8,7 @@ from app.models.collaboration import (
     Notification,
     ActivityLog,
     MeetingNote,
+    TeamMessage,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "Notification",
     "ActivityLog",
     "MeetingNote",
+    "TeamMessage",
 ]

@@ -341,3 +341,70 @@ def test_optional_resend_email_delivery(monkeypatch):
         monkeypatch.delenv("RESEND_API_KEY", raising=False)
         get_settings.cache_clear()
 
+
+def test_team_chat_messages_and_permissions(client):
+    leader = register_user(client, "Chat Leader", "chatleader@example.com")
+    member = register_user(client, "Chat Member", "chatmember@example.com")
+    outsider = register_user(client, "Chat Outsider", "chatoutsider@example.com")
+
+    leader_hdr = auth_header(leader["access_token"])
+    member_hdr = auth_header(member["access_token"])
+    outsider_hdr = auth_header(outsider["access_token"])
+
+    team = client.post("/api/teams", json={"name": "Comms Squad"}, headers=leader_hdr).json()
+    inv = client.post(
+        f"/api/teams/{team['id']}/invite",
+        json={"email": "chatmember@example.com", "role": "Team Member"},
+        headers=leader_hdr,
+    ).json()
+    client.post("/api/teams/join", json={"token": inv["token"]}, headers=member_hdr)
+
+    # Team channel message
+    msg_resp = client.post(
+        f"/api/team-chat/{team['id']}/messages",
+        json={"content": "Hey team, ready for standup?"},
+        headers=leader_hdr,
+    )
+    assert msg_resp.status_code == 201, msg_resp.text
+    assert msg_resp.json()["sender_name"] == "Chat Leader"
+
+    # Member sees channel message
+    list_resp = client.get(f"/api/team-chat/{team['id']}/messages", headers=member_hdr)
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()) == 1
+
+    # Direct message creates notification and is isolated from general channel
+    dm_resp = client.post(
+        f"/api/team-chat/{team['id']}/messages",
+        json={"content": "Can you check the API logs?", "recipient_id": member["user"]["id"]},
+        headers=leader_hdr,
+    )
+    assert dm_resp.status_code == 201
+
+    dm_list = client.get(
+        f"/api/team-chat/{team['id']}/messages?dm_user_id={leader['user']['id']}",
+        headers=member_hdr,
+    )
+    assert dm_list.status_code == 200
+    assert len(dm_list.json()) == 1
+    assert dm_list.json()[0]["content"] == "Can you check the API logs?"
+
+    # General channel still has only 1 message
+    assert len(client.get(f"/api/team-chat/{team['id']}/messages", headers=member_hdr).json()) == 1
+
+    # Outsider is forbidden from reading or posting
+    assert client.get(f"/api/team-chat/{team['id']}/messages", headers=outsider_hdr).status_code == 403
+    assert (
+        client.post(
+            f"/api/team-chat/{team['id']}/messages",
+            json={"content": "Intruder"},
+            headers=outsider_hdr,
+        ).status_code
+        == 403
+    )
+
+    # Online status endpoint works for team members
+    online_resp = client.get(f"/api/team-chat/{team['id']}/online", headers=member_hdr)
+    assert online_resp.status_code == 200
+    assert "online_users" in online_resp.json()
+

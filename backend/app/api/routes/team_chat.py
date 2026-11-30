@@ -1,0 +1,338 @@
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Set
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session, joinedload
+
+from app.api.deps import get_current_user, get_team_membership
+from app.core.security import decode_access_token
+from app.database.session import SessionLocal, get_db
+from app.models.collaboration import TeamMessage
+from app.models.team import TeamMember
+from app.models.user import User
+from app.schemas.collaboration import TeamMessageCreate, TeamMessageOut
+from app.utils.notifications import create_notification
+
+router = APIRouter(tags=["Team Communication"])
+
+
+class TeamConnectionManager:
+    """In-memory WebSocket connection registry for real-time team chat & WebRTC call signaling."""
+
+    def __init__(self):
+        # team_id -> user_id -> set of active WebSocket connections
+        self.connections: Dict[str, Dict[str, Set[WebSocket]]] = defaultdict(lambda: defaultdict(set))
+        # team_id -> set of user_ids currently in an active call
+        self.active_calls: Dict[str, Dict[str, dict]] = defaultdict(dict)
+
+    async def connect(self, team_id: str, user_id: str, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.connections[team_id][user_id].add(websocket)
+        await self.broadcast_presence(team_id)
+
+    async def disconnect(self, team_id: str, user_id: str, websocket: WebSocket) -> None:
+        user_sockets = self.connections.get(team_id, {}).get(user_id)
+        if user_sockets and websocket in user_sockets:
+            user_sockets.remove(websocket)
+        if user_sockets is not None and len(user_sockets) == 0:
+            self.connections[team_id].pop(user_id, None)
+            if user_id in self.active_calls.get(team_id, {}):
+                self.active_calls[team_id].pop(user_id, None)
+                await self.broadcast_to_team(
+                    team_id,
+                    {"type": "call_peer_left", "user_id": user_id},
+                )
+        if not self.connections.get(team_id):
+            self.connections.pop(team_id, None)
+            self.active_calls.pop(team_id, None)
+        else:
+            await self.broadcast_presence(team_id)
+
+    def online_user_ids(self, team_id: str) -> List[str]:
+        return list(self.connections.get(team_id, {}).keys())
+
+    async def send_to_user(self, team_id: str, user_id: str, payload: dict) -> None:
+        sockets = list(self.connections.get(team_id, {}).get(user_id, set()))
+        for ws in sockets:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+
+    async def broadcast_to_team(self, team_id: str, payload: dict, exclude_user_id: Optional[str] = None) -> None:
+        members = self.connections.get(team_id, {})
+        for uid, sockets in list(members.items()):
+            if exclude_user_id and uid == exclude_user_id:
+                continue
+            for ws in list(sockets):
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    pass
+
+    async def broadcast_presence(self, team_id: str) -> None:
+        await self.broadcast_to_team(
+            team_id,
+            {
+                "type": "presence",
+                "online_users": self.online_user_ids(team_id),
+                "call_participants": list(self.active_calls.get(team_id, {}).values()),
+            },
+        )
+
+
+manager = TeamConnectionManager()
+
+
+def _serialize_message(msg: TeamMessage) -> TeamMessageOut:
+    return TeamMessageOut(
+        id=msg.id,
+        team_id=msg.team_id,
+        sender_id=msg.sender_id,
+        sender_name=msg.sender.full_name if msg.sender else "Teammate",
+        sender_avatar=msg.sender.avatar_url if msg.sender else None,
+        recipient_id=msg.recipient_id,
+        message_type=msg.message_type,
+        content=msg.content,
+        created_at=msg.created_at,
+    )
+
+
+@router.get("/team-chat/{team_id}/messages", response_model=List[TeamMessageOut])
+def list_team_messages(
+    team_id: str,
+    dm_user_id: Optional[str] = Query(None),
+    limit: int = Query(80, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    get_team_membership(db, team_id, current_user.id)
+
+    query = (
+        db.query(TeamMessage)
+        .options(joinedload(TeamMessage.sender))
+        .filter(TeamMessage.team_id == team_id)
+    )
+    if dm_user_id:
+        query = query.filter(
+            or_(
+                and_(TeamMessage.sender_id == current_user.id, TeamMessage.recipient_id == dm_user_id),
+                and_(TeamMessage.sender_id == dm_user_id, TeamMessage.recipient_id == current_user.id),
+            )
+        )
+    else:
+        query = query.filter(TeamMessage.recipient_id.is_(None))
+
+    rows = query.order_by(TeamMessage.created_at.desc()).limit(limit).all()
+    rows.reverse()
+    return [_serialize_message(r) for r in rows]
+
+
+@router.post("/team-chat/{team_id}/messages", response_model=TeamMessageOut, status_code=status.HTTP_201_CREATED)
+async def send_team_message(
+    team_id: str,
+    payload: TeamMessageCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    get_team_membership(db, team_id, current_user.id)
+
+    if payload.recipient_id:
+        recipient_member = (
+            db.query(TeamMember)
+            .filter(TeamMember.team_id == team_id, TeamMember.user_id == payload.recipient_id)
+            .first()
+        )
+        if not recipient_member:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Recipient is not in this team.")
+
+    msg = TeamMessage(
+        team_id=team_id,
+        sender_id=current_user.id,
+        recipient_id=payload.recipient_id,
+        message_type=payload.message_type,
+        content=payload.content.strip(),
+    )
+    db.add(msg)
+
+    if payload.recipient_id and payload.recipient_id != current_user.id and payload.message_type == "text":
+        create_notification(
+            db,
+            user_id=payload.recipient_id,
+            notif_type="team_message",
+            title=f"Message from {current_user.full_name}",
+            message=msg.content[:140],
+            link=f"/chat?teamId={team_id}&dm={current_user.id}",
+        )
+
+    db.commit()
+    loaded = (
+        db.query(TeamMessage)
+        .options(joinedload(TeamMessage.sender))
+        .filter(TeamMessage.id == msg.id)
+        .first()
+    )
+    out = _serialize_message(loaded)
+    event_payload = {"type": "chat_message", "message": out.model_dump(mode="json")}
+
+    if payload.recipient_id:
+        await manager.send_to_user(team_id, current_user.id, event_payload)
+        if payload.recipient_id != current_user.id:
+            await manager.send_to_user(team_id, payload.recipient_id, event_payload)
+    else:
+        await manager.broadcast_to_team(team_id, event_payload)
+
+    return out
+
+
+@router.get("/team-chat/{team_id}/online")
+def get_team_online_status(
+    team_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    get_team_membership(db, team_id, current_user.id)
+    return {
+        "online_users": manager.online_user_ids(team_id),
+        "call_participants": list(manager.active_calls.get(team_id, {}).values()),
+    }
+
+
+@router.websocket("/ws/teams/{team_id}")
+async def team_websocket(websocket: WebSocket, team_id: str, token: str = Query(...)):
+    payload = decode_access_token(token)
+    if not payload or "sub" not in payload:
+        await websocket.close(code=4001)
+        return
+
+    user_id = str(payload["sub"])
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
+        membership = (
+            db.query(TeamMember)
+            .filter(TeamMember.team_id == team_id, TeamMember.user_id == user_id)
+            .first()
+        )
+        if not user or not membership:
+            await websocket.close(code=4003)
+            return
+        user_info = {
+            "user_id": user.id,
+            "full_name": user.full_name,
+            "avatar_url": user.avatar_url,
+        }
+    finally:
+        db.close()
+
+    await manager.connect(team_id, user_id, websocket)
+    try:
+        while True:
+            data: Dict[str, Any] = await websocket.receive_json()
+            msg_type = data.get("type")
+
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+
+            elif msg_type == "typing":
+                target_id = data.get("recipient_id")
+                typing_event = {
+                    "type": "typing",
+                    "user_id": user_id,
+                    "user_name": user_info["full_name"],
+                    "recipient_id": target_id,
+                    "is_typing": bool(data.get("is_typing", True)),
+                }
+                if target_id:
+                    await manager.send_to_user(team_id, target_id, typing_event)
+                else:
+                    await manager.broadcast_to_team(team_id, typing_event, exclude_user_id=user_id)
+
+            elif msg_type == "call_join":
+                mode = data.get("mode", "video")
+                participant = {
+                    **user_info,
+                    "mode": mode,
+                    "audio": bool(data.get("audio", True)),
+                    "video": bool(data.get("video", mode == "video")),
+                }
+                manager.active_calls[team_id][user_id] = participant
+                await manager.broadcast_to_team(
+                    team_id,
+                    {
+                        "type": "call_peer_joined",
+                        "participant": participant,
+                        "call_participants": list(manager.active_calls[team_id].values()),
+                    },
+                    exclude_user_id=user_id,
+                )
+                await manager.broadcast_presence(team_id)
+
+            elif msg_type == "call_invite":
+                target_id = data.get("target_user_id")
+                invite_event = {
+                    "type": "call_invite",
+                    "team_id": team_id,
+                    "from_user": user_info,
+                    "mode": data.get("mode", "video"),
+                }
+                if target_id:
+                    await manager.send_to_user(team_id, target_id, invite_event)
+                else:
+                    await manager.broadcast_to_team(team_id, invite_event, exclude_user_id=user_id)
+
+            elif msg_type == "call_decline":
+                target_id = data.get("target_user_id")
+                decline_event = {
+                    "type": "call_decline",
+                    "from_user": user_info,
+                }
+                if target_id:
+                    await manager.send_to_user(team_id, target_id, decline_event)
+
+            elif msg_type == "call_leave":
+                manager.active_calls.get(team_id, {}).pop(user_id, None)
+                await manager.broadcast_to_team(
+                    team_id,
+                    {
+                        "type": "call_peer_left",
+                        "user_id": user_id,
+                        "call_participants": list(manager.active_calls.get(team_id, {}).values()),
+                    },
+                    exclude_user_id=user_id,
+                )
+                await manager.broadcast_presence(team_id)
+
+            elif msg_type == "media_state":
+                if user_id in manager.active_calls.get(team_id, {}):
+                    manager.active_calls[team_id][user_id]["audio"] = bool(data.get("audio", True))
+                    manager.active_calls[team_id][user_id]["video"] = bool(data.get("video", False))
+                await manager.broadcast_to_team(
+                    team_id,
+                    {
+                        "type": "media_state",
+                        "user_id": user_id,
+                        "audio": bool(data.get("audio", True)),
+                        "video": bool(data.get("video", False)),
+                    },
+                    exclude_user_id=user_id,
+                )
+
+            elif msg_type in ("webrtc_offer", "webrtc_answer", "webrtc_ice_candidate"):
+                target_id = data.get("target_user_id")
+                if target_id:
+                    await manager.send_to_user(
+                        team_id,
+                        target_id,
+                        {
+                            "type": msg_type,
+                            "from_user_id": user_id,
+                            "from_user": user_info,
+                            "sdp": data.get("sdp"),
+                            "candidate": data.get("candidate"),
+                        },
+                    )
+    except WebSocketDisconnect:
+        await manager.disconnect(team_id, user_id, websocket)
+    except Exception:
+        await manager.disconnect(team_id, user_id, websocket)

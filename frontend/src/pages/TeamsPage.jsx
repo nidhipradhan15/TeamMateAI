@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Copy, MailPlus, Plus, Shield, Trash2, UserPlus, Users, Edit3 } from 'lucide-react';
+import { Copy, MailPlus, MessageSquare, Plus, Shield, Trash2, UserPlus, Users, Edit3 } from 'lucide-react';
 import api, { extractErrorMessage } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { useAuth } from '../context/AuthContext';
@@ -249,38 +249,47 @@ export default function TeamsPage() {
                       {selectedTeam.description || 'No team description provided.'}
                     </p>
                   </div>
-                  {isLeader && (
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setInviteModal({ open: true, email: '', role: 'Team Member' })}
-                        className="btn-primary"
-                      >
-                        <MailPlus className="h-4 w-4" /> Invite Member
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setTeamModal({
-                            open: true,
-                            mode: 'edit',
-                            name: selectedTeam.name,
-                            description: selectedTeam.description || '',
-                          })
-                        }
-                        className="btn-secondary"
-                      >
-                        <Edit3 className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTeamConfirm(true)}
-                        className="btn-ghost text-[#EF4444]"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/chat?teamId=${selectedTeam.id}`)}
+                      className="btn-secondary"
+                    >
+                      <MessageSquare className="h-4 w-4" /> Team Chat &amp; Call
+                    </button>
+                    {isLeader && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setInviteModal({ open: true, email: '', role: 'Team Member' })}
+                          className="btn-primary"
+                        >
+                          <MailPlus className="h-4 w-4" /> Invite Member
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTeamModal({
+                              open: true,
+                              mode: 'edit',
+                              name: selectedTeam.name,
+                              description: selectedTeam.description || '',
+                            })
+                          }
+                          className="btn-secondary"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTeamConfirm(true)}
+                          className="btn-ghost text-[#EF4444]"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 {lastInvite && (
@@ -343,26 +352,38 @@ export default function TeamsPage() {
                         Active: <strong className="text-slate-800 dark:text-slate-200">{member.active_task_count}</strong> · Completed:{' '}
                         <strong className="text-[#22C55E]">{member.completed_task_count}</strong>
                       </span>
-                      {isLeader && member.user_id !== user?.id && (
-                        <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1">
+                        {member.user_id !== user?.id && (
                           <button
                             type="button"
-                            onClick={() => handleRoleToggle(member)}
-                            className="btn-ghost px-2 py-1 text-xs"
-                            title="Toggle Team Role"
+                            onClick={() => navigate(`/chat?teamId=${selectedTeam.id}&dm=${member.user_id}`)}
+                            className="btn-ghost px-2 py-1 text-xs text-[#6257E8] dark:text-[#A78BFA]"
+                            title={`Message ${member.user?.full_name}`}
                           >
-                            <Shield className="h-3.5 w-3.5" /> Role
+                            <MessageSquare className="h-3.5 w-3.5" /> Chat
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setMemberToRemove(member)}
-                            className="btn-ghost px-2 py-1 text-xs text-[#EF4444]"
-                            title="Remove Member"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
+                        )}
+                        {isLeader && member.user_id !== user?.id && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleRoleToggle(member)}
+                              className="btn-ghost px-2 py-1 text-xs"
+                              title="Toggle Team Role"
+                            >
+                              <Shield className="h-3.5 w-3.5" /> Role
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMemberToRemove(member)}
+                              className="btn-ghost px-2 py-1 text-xs text-[#EF4444]"
+                              title="Remove Member"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
